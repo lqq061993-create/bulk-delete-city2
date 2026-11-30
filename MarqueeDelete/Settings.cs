@@ -154,8 +154,8 @@ namespace MarqueeDelete
         [SettingsUISection(TabGeneral, GroupGlobalUndo)]
         public bool UndoTrackZone { get; set; } = true;
 
-        [SettingsUISection(TabGeneral, GroupGlobalUndo)]
-        public bool UndoTrackTerrain { get; set; } = true;
+        [SettingsUIHidden]
+        public bool UndoTrackTerrain { get; set; }
 
         [SettingsUISection(TabGeneral, GroupGlobalUndo)]
         [SettingsUISlider(min = 1f, max = 20f, step = 1f)]
@@ -500,7 +500,7 @@ namespace MarqueeDelete
             UndoTrackBulldoze = true;
             UndoTrackUpgrade = true;
             UndoTrackZone = true;
-            UndoTrackTerrain = true;
+            UndoTrackTerrain = false;
             MaxUndoHistorySteps = 10;
             MaxAssetOverlayBudget = 1600;
             DeletionBatchSize = 128;

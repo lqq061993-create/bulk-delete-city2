@@ -311,18 +311,14 @@ namespace MarqueeDelete
 
             /// <summary>
             /// Junction verdicts decided before a resumed snapshot emits anything. Null on every batch
-            /// that is not a resume: there the restore checks junction positions only and never reads
-            /// edge identities, so no cache exists to go stale. A resume sets
+            /// that is not a resume. Live connectivity is checked at emission. A resume sets
             /// <see cref="IdentityGate"/> and the next Step decides again against the city as it is
             /// then, tolerating only the segments this snapshot emitted itself.
             /// </summary>
             public NetVerdictCache Verdicts;
 
             /// <summary>
-            /// True when this snapshot is being resumed after a pause. Identity comparison of junction
-            /// edges happens on that path and on no other: the restore is supposed to trade a batch of
-            /// accuracy for stability, and the acceptance is that a road the player splices into a
-            /// paused undo is caught, while one spliced during uninterrupted batches is not.
+            /// True when this snapshot needs the history-wide resume preflight.
             /// </summary>
             public bool IdentityGate;
 
@@ -1152,6 +1148,30 @@ namespace MarqueeDelete
             }
         }
 
+        internal static DetachedSnapshot KeepDetachedCategories(DetachedSnapshot wrap, UndoAssetMask mask)
+        {
+            if (!(wrap?.RawSnapshot is UndoSnapshot original)) return null;
+            UndoCategoryCounts counts = original.Counts.Filter(mask);
+            if (counts.Total == 0) return null;
+
+            var remainder = new UndoSnapshot
+            {
+                Counts = counts,
+                NotCaptured = original.NotCaptured.Filter(mask),
+                TotalCount = counts.Total,
+                Truncated = original.Truncated,
+            };
+            if ((mask & UndoAssetMask.Networks) != 0) remainder.Nets.AddRange(original.Nets);
+            if ((mask & UndoAssetMask.Areas) != 0) remainder.Areas.AddRange(original.Areas);
+            if ((mask & UndoAssetMask.Buildings) != 0) remainder.Buildings.AddRange(original.Buildings);
+            foreach (var entity in original.Objects)
+            {
+                if ((SelectiveUndoClassifier.ToMaskBit(entity.Category) & mask) != 0)
+                    remainder.Objects.Add(entity);
+            }
+            return new DetachedSnapshot(remainder, remainder);
+        }
+
         internal bool StartDetachedUndo(DetachedSnapshot wrap, UndoAssetMask mask)
         {
             UndoSnapshot snap = wrap?.RawSnapshot as UndoSnapshot;
@@ -1338,10 +1358,8 @@ namespace MarqueeDelete
             EnsurePreExistingSnapshot(em);
             var snap = m_Tracker.ActiveSnapshot;
 
-            // Junction verdicts, on a resumed snapshot only, are taken here before it emits its first
-            // command: once a batch has landed, the junctions include edges this undo itself rebuilt,
-            // and judging them then would call our own siblings foreign newcomers. A snapshot that is
-            // not a resume keeps no cache at all - its batches check positions only.
+            // Resume preflight additionally matches rebuilt edges across all remaining segments.
+            // Every emission also checks the live endpoints it resolves.
             EnsureNetVerdicts(em, snap);
             long started = Stopwatch.GetTimestamp();
             double budget = StepTimeBudgetMs * Stopwatch.Frequency / 1000.0;
@@ -1441,7 +1459,7 @@ namespace MarqueeDelete
                             {
                                 float liveNodeTolerance = snap.Verdicts == null ? 2.0f : NetConnectivityPolicy.EndpointTolerance;
                                 Entity submittedStart, submittedEnd;
-                                if (EmitNetRecord(em, ecb, op.Net, op.HasOwner, owner, liveNodeTolerance, out submittedStart, out submittedEnd))
+                                if (EmitNetRecord(em, ecb, op.Net, op.HasOwner, owner, liveNodeTolerance, out submittedStart, out submittedEnd, snap))
                                 {
                                     if (!op.HasOwner)
                                     {
@@ -1890,8 +1908,7 @@ namespace MarqueeDelete
 
         /// <summary>
         /// Decides every junction verdict for a resumed snapshot and stores it. It does nothing on a
-        /// snapshot that is not a resume: uninterrupted batches check junction positions only, and
-        /// giving them a cache would let a stale approval outlive the batch that took it.
+        /// snapshot that is not a resume. Live connectivity is checked separately at emission.
         ///
         /// The pass walks the very same operation stream the restore loop walks, so a verdict's index
         /// is the operation's <c>NetIndex</c>. Segments this snapshot already emitted are skipped -
@@ -1982,6 +1999,50 @@ namespace MarqueeDelete
         /// Returns the snapshot's claim list, growing it only when the snapshot emitted more segments
         /// since the last resume. Entries already awarded are carried over untouched.
         /// </summary>
+        private static bool LiveNetLinksIntact(EntityManager em, in UndoNetRecord rec, Entity start,
+            Entity end, UndoSnapshot snapshot)
+        {
+            if (start == Entity.Null && end == Entity.Null) return true;
+
+            Entity[] claims = EnsureEmittedClaims(snapshot);
+            var startProbe = ReadLiveEndpoint(em, start, rec.StartLinkIds);
+            var endProbe = ReadLiveEndpoint(em, end, rec.EndLinkIds);
+            if (snapshot.EmittedNets.Count > 0 &&
+                (!AllowsLiveEndpoint(startProbe, rec.StartNode, claims) ||
+                 !AllowsLiveEndpoint(endProbe, rec.EndNode, claims)))
+            {
+                ClaimEmittedEdges(em, snapshot, claims, new List<EndpointProbe> { startProbe, endProbe });
+            }
+
+            return AllowsLiveEndpoint(startProbe, rec.StartNode, claims) &&
+                   AllowsLiveEndpoint(endProbe, rec.EndNode, claims);
+        }
+
+        private static EndpointProbe ReadLiveEndpoint(EntityManager em, Entity node, Entity[] recorded)
+        {
+            return new EndpointProbe
+            {
+                Junction = node,
+                HasNetNode = node != Entity.Null && em.HasComponent<NetNode>(node),
+                RecordedIds = recorded,
+                ActualIds = node != Entity.Null ? ReadLinkIdentities(em, node, Entity.Null) : null,
+            };
+        }
+
+        private static bool AllowsLiveEndpoint(in EndpointProbe probe, Entity recordedNode, Entity[] claims)
+        {
+            if (probe.Junction == Entity.Null) return true;
+            if (!probe.HasNetNode || probe.RecordedIds == null || probe.ActualIds == null) return false;
+
+            foreach (Entity edge in probe.ActualIds)
+            {
+                if (!IsRecordedLink(probe.RecordedIds, edge) && !IsClaimed(claims, edge))
+                    return false;
+            }
+            // A different entity needs a connecting edge as evidence, even at the exact same position.
+            return probe.Junction == recordedNode || probe.ActualIds.Length > 0;
+        }
+
         private static Entity[] EnsureEmittedClaims(UndoSnapshot snap)
         {
             Entity[] claims = snap.EmittedNetClaims;
@@ -2068,10 +2129,8 @@ namespace MarqueeDelete
         /// Says whether the segment may be emitted. Two paths, and which one runs is decided by the
         /// snapshot, never by the batch:
         ///
-        /// A plain batch has no verdict cache and checks junction <em>positions</em> only. Edge
-        /// identities are not read at all there. The accepted consequence is that a road the player
-        /// links while an uninterrupted undo is running is not noticed; that is the stability this
-        /// path buys, and it is not a defect to be patched back in per batch.
+        /// This check handles endpoint drift and cached resume decisions. EmitNetRecord rechecks
+        /// the live connectivity of the exact endpoints before adding a creation command.
         ///
         /// A resumed snapshot has a cache taken by <see cref="EnsureNetVerdicts"/> and reads it. A
         /// missing entry, or an index outside the cache, is an internal invariant failure and not a
@@ -2371,7 +2430,11 @@ namespace MarqueeDelete
             if (startUnknown ^ endUnknown)
             {
                 Entity known = startUnknown ? emitted.SubmittedEnd : emitted.SubmittedStart;
-                return (shape.Start == known || shape.End == known) ? 2 : 0;
+                Entity farEnd = shape.Start == known ? shape.End :
+                    shape.End == known ? shape.Start : Entity.Null;
+                float3 recordedFarEnd = startUnknown ? emitted.RecordedStartPos : emitted.RecordedEndPos;
+                return TryReadJunctionPosition(em, farEnd, out float3 position) &&
+                       Distance3(position, recordedFarEnd) <= UninterruptedNodeDriftTolerance ? 2 : 0;
             }
 
             return EdgeMeetsRecordedGeometry(em, shape, emitted) ? 3 : 0;
@@ -3475,7 +3538,8 @@ namespace MarqueeDelete
             Entity ownerEntity,
             float liveNodeTolerance,
             out Entity submittedStart,
-            out Entity submittedEnd)
+            out Entity submittedEnd,
+            UndoSnapshot snapshot = null)
         {
             submittedStart = Entity.Null;
             submittedEnd = Entity.Null;
@@ -3559,6 +3623,13 @@ namespace MarqueeDelete
                 {
                     endEntity = liveEnd;
                 }
+            }
+
+            // Check the exact junctions this command would reuse, including changes since a resume.
+            if (snapshot != null && !hasOwner && !LiveNetLinksIntact(em, rec, startEntity, endEntity, snapshot))
+            {
+                m_NetIdentityRejected++;
+                return false;
             }
 
             if (startEntity != Entity.Null && startEntity == endEntity)

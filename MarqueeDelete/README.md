@@ -28,7 +28,7 @@
 2. **资产/分区过滤与路口设施独立移除**：支持五大建筑分区与六类静态资产筛选；在地面视图展开 **管网细分 → 路口设施**，可单独移除或批量清理普通路口的红绿灯与过街斑马线。
 3. **多重安全防线**：联动原版地下视图；默认开启删除确认，包含市政/独特/重点建筑时弹出名录二次确认；自动保护地图边缘外部连接、行政区与地图边界区块。
 4. **独立全局撤回（`Ctrl+Z`）与选择性分步恢复**：
-   - 支持撤回上一步的批量删除、新建建造、推土机单删、道路/建筑升级替换、分区涂刷与地形改造；
+   - 支持撤回上一步的批量删除、新建建造、推土机单删、道路/建筑升级替换和分区涂刷。地形撤回暂停，待验证笔刷像素差量后再启用。
    - 道路撤回支持血缘对账与原地复原（处理 `Combine` 延长合并、`Replace` 替身替换与 `Split` 中段拆分保留两半段，并对二次接路提供拓扑保护）；
    - 建筑支持与原生 `Prefab` 一致的 `SubNet` 原子重建；
    - 撤回仅恢复几何与基础属性，不还原住户、就业、经济、车辆与市民模拟状态。
@@ -52,9 +52,9 @@
 
 ### 3. 全局撤回与选择性恢复引擎
 - **`GlobalUndo.cs` / `GlobalUndoPolicy.cs`**：
-  - `GlobalUndoPreApplySystem` 与 `GlobalUndoPostApplySystem` 在原版工具提交前后捕获网络血缘（`Temp.m_Original`、`TempFlags`）、分区格子与 `64×64` 地形高度图块；
+  - `GlobalUndoPreApplySystem` 与 `GlobalUndoPostApplySystem` 在原版工具提交前后捕获网络血缘（`Temp.m_Original`、`TempFlags`）和实际变更的分区格子；
   - 精确区分纯建路连带调整与语义升级（`Build` vs `UpgradeReplace`），通过三次贝塞尔共线判定识别中段拆分链；
-  - 按 `DeletingCreated → WaitingPostDelete → RestoringInPlaceNets → RestoringDeleted → RestoringZoneAndTerrain` 分阶段安全回放。
+  - 按 `DeletingCreated → WaitingPostDelete → RestoringInPlaceNets → RestoringDeleted → 分区恢复` 分阶段安全回放。
 - **`DeletionUndo.cs` / `SelectiveUndoLogic.cs` / `UndoBatchPolicy.cs`**：按帧预算提交静态资产重建请求，支持建筑 `Prefab` 驱动的一次性 `SubNet` 重建、`MarqueeDeleteUndoSystem` 残留载体清理，以及暂停/恢复后的实体身份防错接校验。
 
 ### 4. 前端界面（`ui/src/mods/`）

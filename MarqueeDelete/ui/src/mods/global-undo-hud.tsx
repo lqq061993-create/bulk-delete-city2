@@ -283,12 +283,6 @@ export function GlobalUndoOverlay(): JSX.Element | null {
             enabled: globalUndo.enabled && globalUndo.trackZone,
             raw: globalUndo.trackZone,
         },
-        {
-            key: "undoTrackTerrain",
-            label: t("MarqueeDelete.GlobalUndoTrackTerrain", "Terrain"),
-            enabled: globalUndo.enabled && globalUndo.trackTerrain,
-            raw: globalUndo.trackTerrain,
-        },
     ];
 
     const finishedSummary = undo.finishedNotice
@@ -451,8 +445,8 @@ export function GlobalUndoOverlay(): JSX.Element | null {
                                             </span>
                                             <span className={styles.emptySubText}>
                                                 {isZh
-                                                    ? "建造、拆除、升级、分区或地形操作会自动记录"
-                                                    : "Build, bulldoze, upgrade, zone, or terrain actions appear here"}
+                                                    ? "建造、拆除、升级或分区操作会自动记录"
+                                                    : "Build, bulldoze, upgrade, or zone actions appear here"}
                                             </span>
                                         </div>
                                     ) : (

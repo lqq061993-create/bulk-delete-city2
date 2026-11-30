@@ -760,8 +760,13 @@ export function MarqueeFooter(props: {
             return <div className={styles.infoHintBanner}><span>{t("MarqueeDelete.RoadFacilityRunning", "Applying junction changes. Press Esc to stop.")}</span></div>;
         }
         if (sel.notice.startsWith("facility_result|")) {
-            const [, submitted, skipped] = sel.notice.split("|");
-            return <div className={styles.infoHintBanner}><span>{t("MarqueeDelete.RoadFacilityResult", "Submitted {0} changes. {1} were skipped or stopped.").replace("{0}", submitted).replace("{1}", skipped)}</span></div>;
+            const [, reason, submitted, skipped, pending] = sel.notice.split("|");
+            const summary = t("MarqueeDelete.RoadFacilityResult", "Submitted {0}. Skipped {1} invalid targets. {2} unprocessed.")
+                .replace("{0}", submitted).replace("{1}", skipped).replace("{2}", pending);
+            const status = reason === "blocked"
+                ? t("MarqueeDelete.RoadFacilityBlocked", "Stopped by the compatibility check.")
+                : reason === "cancelled" ? t("MarqueeDelete.RoadFacilityCancelled", "Stopped by the player.") : "";
+            return <div className={styles.infoHintBanner}><span>{status ? `${status} ${summary}` : summary}</span></div>;
         }
         if (sel.notice === "protected") {
             return <div className={styles.importantWarnBanner}>{t("MarqueeDelete.SelectionProtected", "This selection would remove a protected object. Adjust the area or filters.")}</div>;

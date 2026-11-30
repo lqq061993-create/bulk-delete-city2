@@ -45,16 +45,19 @@ namespace MarqueeDelete
             }
         }
 
-        public int GetFilteredSum(UndoAssetMask mask)
+        public int GetFilteredSum(UndoAssetMask mask) => Filter(mask).Total;
+
+        public UndoCategoryCounts Filter(UndoAssetMask mask)
         {
-            int sum = 0;
-            if ((mask & UndoAssetMask.Buildings) != 0) sum += Buildings;
-            if ((mask & UndoAssetMask.Networks) != 0) sum += Networks;
-            if ((mask & UndoAssetMask.Areas) != 0) sum += Areas;
-            if ((mask & UndoAssetMask.Trees) != 0) sum += Trees;
-            if ((mask & UndoAssetMask.Props) != 0) sum += Props;
-            if ((mask & UndoAssetMask.Decals) != 0) sum += Decals;
-            return sum;
+            return new UndoCategoryCounts
+            {
+                Buildings = (mask & UndoAssetMask.Buildings) != 0 ? Buildings : 0,
+                Networks = (mask & UndoAssetMask.Networks) != 0 ? Networks : 0,
+                Areas = (mask & UndoAssetMask.Areas) != 0 ? Areas : 0,
+                Trees = (mask & UndoAssetMask.Trees) != 0 ? Trees : 0,
+                Props = (mask & UndoAssetMask.Props) != 0 ? Props : 0,
+                Decals = (mask & UndoAssetMask.Decals) != 0 ? Decals : 0,
+            };
         }
 
         public bool Equals(UndoCategoryCounts other)

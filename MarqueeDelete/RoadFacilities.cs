@@ -286,6 +286,7 @@ namespace MarqueeDelete
         private SelectionResult m_FacilityBatch;
         private int m_FacilityCursor;
         private int m_FacilitySubmitted;
+        private int m_FacilitySkipped;
 
         internal RoadFacilityMode FacilityMode { get; private set; }
         internal bool IsEditingRoadFacilities => FacilityMode != RoadFacilityMode.None;
@@ -323,6 +324,7 @@ namespace MarqueeDelete
             m_FacilityBatch = current;
             m_FacilityCursor = 0;
             m_FacilitySubmitted = 0;
+            m_FacilitySkipped = 0;
             SelectionNotice = "facility_running";
         }
 
@@ -334,7 +336,8 @@ namespace MarqueeDelete
                                  !GlobalUndoPanelOpen && !ColorModalOpen && !m_ImportantModalOpen &&
                                  !m_EscapeGate.IsConsumedThisFrame(frameCount) &&
                                  m_EscapeGate.TryConsume(frameCount);
-            bool stopped = escapeStopped || !CanSubmitDeletionNow;
+            bool blocked = !CanSubmitDeletionNow;
+            bool stopped = escapeStopped || blocked;
             if (!stopped)
             {
                 var buffer = m_DeletionBarrier.CreateCommandBuffer();
@@ -345,12 +348,17 @@ namespace MarqueeDelete
                     var target = batch.FacilityTargets[m_FacilityCursor];
                     if (RoadFacilities.TrySubmit(EntityManager, buffer, batch, in target, m_FacilityUpdated))
                         m_FacilitySubmitted += target.Count;
+                    else
+                        m_FacilitySkipped += target.Count;
                 }
                 if (m_FacilityCursor < batch.FacilityTargets.Count) return;
             }
 
             m_FacilityBatch = null;
-            SelectionNotice = $"facility_result|{m_FacilitySubmitted}|{batch.Count - m_FacilitySubmitted}";
+            int unprocessed = batch.Count - m_FacilitySubmitted - m_FacilitySkipped;
+            string reason = blocked ? "blocked" : escapeStopped ? "cancelled" : "complete";
+            SelectionNotice = $"facility_result|{reason}|{m_FacilitySubmitted}|{m_FacilitySkipped}|{unprocessed}";
+            AppendStatusLine($"[State: facility-result, Mode: {batch.FacilityMode}, Reason: {reason}, Submitted: {m_FacilitySubmitted}, Skipped: {m_FacilitySkipped}, Unprocessed: {unprocessed}]");
         }
 
         private static void DrawRoadFacilityMarkers(
