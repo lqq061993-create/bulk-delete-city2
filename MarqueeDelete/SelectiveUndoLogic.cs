@@ -45,16 +45,29 @@ namespace MarqueeDelete
             }
         }
 
-        public int GetFilteredSum(UndoAssetMask mask)
+        internal void Add(UndoCategoryCounts counts)
         {
-            int sum = 0;
-            if ((mask & UndoAssetMask.Buildings) != 0) sum += Buildings;
-            if ((mask & UndoAssetMask.Networks) != 0) sum += Networks;
-            if ((mask & UndoAssetMask.Areas) != 0) sum += Areas;
-            if ((mask & UndoAssetMask.Trees) != 0) sum += Trees;
-            if ((mask & UndoAssetMask.Props) != 0) sum += Props;
-            if ((mask & UndoAssetMask.Decals) != 0) sum += Decals;
-            return sum;
+            Buildings += counts.Buildings;
+            Networks += counts.Networks;
+            Areas += counts.Areas;
+            Trees += counts.Trees;
+            Props += counts.Props;
+            Decals += counts.Decals;
+        }
+
+        public int GetFilteredSum(UndoAssetMask mask) => Filter(mask).Total;
+
+        public UndoCategoryCounts Filter(UndoAssetMask mask)
+        {
+            return new UndoCategoryCounts
+            {
+                Buildings = (mask & UndoAssetMask.Buildings) != 0 ? Buildings : 0,
+                Networks = (mask & UndoAssetMask.Networks) != 0 ? Networks : 0,
+                Areas = (mask & UndoAssetMask.Areas) != 0 ? Areas : 0,
+                Trees = (mask & UndoAssetMask.Trees) != 0 ? Trees : 0,
+                Props = (mask & UndoAssetMask.Props) != 0 ? Props : 0,
+                Decals = (mask & UndoAssetMask.Decals) != 0 ? Decals : 0,
+            };
         }
 
         public bool Equals(UndoCategoryCounts other)
@@ -578,6 +591,7 @@ namespace MarqueeDelete
         public const float RoadNeighborCenterRadius = 48f;
         public const float DisconnectedLotMargin = 32f;
         public const float ZoneableLocalConnectMargin = 8f;
+        public const float BuildingRoadHeightTolerance = 4f;
 
         public static bool BoundsOverlapXZ(
             float minAx, float maxAx, float minAz, float maxAz,
@@ -594,6 +608,13 @@ namespace MarqueeDelete
             if (centerDistXZ <= RoadNeighborCenterRadius) return true;
             if (hasNoRoadEdge && boundsDistXZ <= DisconnectedLotMargin) return true;
             return false;
+        }
+
+        public static bool IsRestoredBuildingRoadCandidate(float centerDistXZ, float boundsDistXZ,
+            bool hasNoRoadEdge, float heightDifference)
+        {
+            return Math.Abs(heightDifference) <= BuildingRoadHeightTolerance &&
+                   IsBuildingAdjacentToRoad(centerDistXZ, boundsDistXZ, hasNoRoadEdge);
         }
 
         public static float ComputeLocalConnectRadius(float nodeDefaultWidth, float searchDistance)

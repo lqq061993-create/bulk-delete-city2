@@ -14,6 +14,7 @@ using Game.Simulation;
 using Game.Tools;
 using Game.Vehicles;
 using Game.Zones;
+using ZoneCell = Game.Zones.Cell;
 using Unity.Collections;
 using Unity.Entities;
 using Unity.Jobs;
@@ -71,7 +72,6 @@ namespace MarqueeDelete
     {
         public Entity Entity;
         public Entity Prefab;
-        public float3 Position;
         public bool HasOwner;
         public Entity OwnerEntity;
     }
@@ -113,6 +113,13 @@ namespace MarqueeDelete
         public bool IsIncidentalBuildAdjustment;
     }
 
+    internal struct InPlaceNetExpectedState
+    {
+        public InPlaceNetRecord EntityState;
+        public InPlaceNetRecord MovedNodeState;
+        public Entity[] Neighbors;
+    }
+
     internal struct TempNetLineage
     {
         public Entity TempEntity;
@@ -122,11 +129,16 @@ namespace MarqueeDelete
         public bool IsEdge;
     }
 
-    internal struct ZoneBlockSnapshot
+    internal struct ZoneCellChange
     {
-        public Entity BlockEntity;
+        public ZoneCell Before;
+        public ZoneCell After;
+    }
+
+    internal sealed class ZoneBlockSnapshot
+    {
         public int2 Size;
-        public Game.Zones.Cell[] Cells;
+        public readonly Dictionary<int, ZoneCellChange> Cells = new Dictionary<int, ZoneCellChange>();
     }
 
     internal sealed class GlobalUndoTransaction : IGlobalUndoHistoryItem
@@ -143,8 +155,10 @@ namespace MarqueeDelete
         public readonly HashSet<Entity> CapturedDeletedOriginals = new HashSet<Entity>();
 
         public readonly Dictionary<Entity, InPlaceNetRecord> InPlaceNetPatches = new Dictionary<Entity, InPlaceNetRecord>();
+        public readonly Dictionary<Entity, InPlaceNetExpectedState> InPlaceNetExpected = new Dictionary<Entity, InPlaceNetExpectedState>();
         public readonly List<Entity> PreservedSplitRefreshTargets = new List<Entity>();
         public readonly Dictionary<Entity, ZoneBlockSnapshot> ZoneChanges = new Dictionary<Entity, ZoneBlockSnapshot>();
+        internal readonly Dictionary<Entity, ZoneBlockSnapshot> PendingZoneChanges = new Dictionary<Entity, ZoneBlockSnapshot>();
         public TerrainPatchData TerrainPatch;
         public bool TerrainEvicted;
         public bool HasRoadBuildReconciliation;
@@ -202,6 +216,7 @@ namespace MarqueeDelete
 
         public void ClearTransientState()
         {
+            PendingZoneChanges.Clear();
             PendingModifiedInPlace = null;
             PendingModifiedDeleteFallbacks = null;
             PendingTempLineage = null;
@@ -278,7 +293,9 @@ namespace MarqueeDelete
             Settings s = Mod.Settings;
             if (s == null)
             {
-                return GlobalUndoTrackOptions.AllEnabled;
+                var defaults = GlobalUndoTrackOptions.AllEnabled;
+                defaults.TrackTerrain = false;
+                return defaults;
             }
             return new GlobalUndoTrackOptions
             {
@@ -287,7 +304,9 @@ namespace MarqueeDelete
                 TrackBulldoze = s.UndoTrackBulldoze,
                 TrackUpgrade = s.UndoTrackUpgrade,
                 TrackZone = s.UndoTrackZone,
-                TrackTerrain = s.UndoTrackTerrain,
+                // Heightmap readback is asynchronous. Capture remains disabled until the
+                // heights produced by an individual brush operation can be identified.
+                TrackTerrain = false,
             };
         }
 
@@ -550,8 +569,8 @@ namespace MarqueeDelete
             }
 
             bool hasTemp = !tempQuery.IsEmptyIgnoreFilter;
-            bool hasZoneTemp = !zoneTempQuery.IsEmptyIgnoreFilter;
-            bool hasBrushTemp = !brushTempQuery.IsEmptyIgnoreFilter;
+            bool hasZoneTemp = opts.TrackZone && !zoneTempQuery.IsEmptyIgnoreFilter;
+            bool hasBrushTemp = opts.TrackTerrain && !brushTempQuery.IsEmptyIgnoreFilter;
             if (!hasTemp && !hasZoneTemp && !hasBrushTemp)
             {
                 return;
@@ -583,7 +602,8 @@ namespace MarqueeDelete
             m_Coalescer.RecordApply(toolId, isBrushing, frame);
             m_PreApplyFrame = frame;
 
-            // 1. Capture Zone Blocks (First-Write-Wins)
+            // Stage only the zoning changes proposed for this apply.
+            m_OpenStroke.PendingZoneChanges.Clear();
             if (opts.TrackZone && hasZoneTemp)
             {
                 CaptureZonePreApply(em, zoneTempQuery, m_OpenStroke);
@@ -632,6 +652,8 @@ namespace MarqueeDelete
                 }
             }
 
+            ConfirmZoneChanges(em, m_OpenStroke);
+
             // 1. Reconcile road-build entity replacements (Node Replace, Edge Replace, Combine, SplitEdge)
             ReconcileRoadBuildPostApply(
                 em,
@@ -660,81 +682,98 @@ namespace MarqueeDelete
         {
             using (NativeArray<Entity> temps = zoneTempQuery.ToEntityArray(Allocator.Temp))
             {
-                for (int i = 0; i < temps.Length; i++)
+                foreach (Entity tempEntity in temps)
                 {
-                    Entity tempEnt = temps[i];
-                    if (!em.Exists(tempEnt) || !em.HasComponent<Temp>(tempEnt))
+                    if (!em.Exists(tempEntity) || !em.HasComponent<Temp>(tempEntity) || !em.HasBuffer<ZoneCell>(tempEntity))
                     {
                         continue;
                     }
 
-                    Temp temp = em.GetComponentData<Temp>(tempEnt);
-                    if ((temp.m_Flags & TempFlags.Cancel) != 0)
+                    Temp temp = em.GetComponentData<Temp>(tempEntity);
+                    Entity original = temp.m_Original;
+                    if ((temp.m_Flags & TempFlags.Cancel) != 0 || original == Entity.Null ||
+                        !em.Exists(original) || em.HasComponent<Deleted>(original) ||
+                        !em.HasComponent<Block>(original) || !em.HasBuffer<ZoneCell>(original))
                     {
                         continue;
                     }
 
-                    Entity orig = temp.m_Original;
-                    if (orig == Entity.Null || tx.ZoneChanges.ContainsKey(orig))
+                    int2 size = em.GetComponentData<Block>(original).m_Size;
+                    DynamicBuffer<ZoneCell> proposed = em.GetBuffer<ZoneCell>(tempEntity, isReadOnly: true);
+                    DynamicBuffer<ZoneCell> live = em.GetBuffer<ZoneCell>(original, isReadOnly: true);
+                    if (ZoneBlockValidationLogic.ValidateRestore(true, size.x, size.y, size.x, size.y,
+                            proposed.Length, live.Length) != ZoneRestoreVerdict.Valid)
                     {
                         continue;
                     }
 
-                    if (!em.Exists(orig) || em.HasComponent<Deleted>(orig) ||
-                        !em.HasComponent<Block>(orig) || !em.HasBuffer<Game.Zones.Cell>(orig))
+                    for (int i = 0; i < live.Length; i++)
                     {
-                        continue;
-                    }
+                        ZoneCell before = live[i];
+                        ZoneCell after = proposed[i];
+                        if (before.m_Zone.m_Index == after.m_Zone.m_Index) continue;
 
-                    Block block = em.GetComponentData<Block>(orig);
-                    DynamicBuffer<Game.Zones.Cell> cellBuf = em.GetBuffer<Game.Zones.Cell>(orig, isReadOnly: true);
-                    int len = cellBuf.Length;
-                    if (len <= 0 || block.m_Size.x <= 0 || block.m_Size.y <= 0 || len != block.m_Size.x * block.m_Size.y)
-                    {
-                        continue;
-                    }
-
-                    // Skip blocks whose zone cells are unchanged by this temp entity (prevents
-                    // phantom no-op undo steps and avoids capturing untouched neighbor blocks).
-                    if (em.HasBuffer<Game.Zones.Cell>(tempEnt))
-                    {
-                        DynamicBuffer<Game.Zones.Cell> tempCells = em.GetBuffer<Game.Zones.Cell>(tempEnt, isReadOnly: true);
-                        if (tempCells.Length == len)
+                        if (!tx.PendingZoneChanges.TryGetValue(original, out ZoneBlockSnapshot pending))
                         {
-                            bool anyChanged = false;
-                            for (int c = 0; c < len; c++)
-                            {
-                                Game.Zones.Cell a = cellBuf[c];
-                                Game.Zones.Cell b = tempCells[c];
-                                if (a.m_Zone.m_Index != b.m_Zone.m_Index ||
-                                    a.m_State != b.m_State ||
-                                    a.m_Height != b.m_Height)
-                                {
-                                    anyChanged = true;
-                                    break;
-                                }
-                            }
-                            if (!anyChanged)
-                            {
-                                continue;
-                            }
+                            pending = new ZoneBlockSnapshot { Size = size };
+                            tx.PendingZoneChanges.Add(original, pending);
                         }
+                        pending.Cells[i] = new ZoneCellChange { Before = before, After = after };
                     }
-
-                    var cells = new Game.Zones.Cell[len];
-                    for (int c = 0; c < len; c++)
-                    {
-                        cells[c] = cellBuf[c];
-                    }
-
-                    tx.ZoneChanges[orig] = new ZoneBlockSnapshot
-                    {
-                        BlockEntity = orig,
-                        Size = block.m_Size,
-                        Cells = cells,
-                    };
                 }
             }
+        }
+
+        private static void ConfirmZoneChanges(EntityManager em, GlobalUndoTransaction tx)
+        {
+            foreach (var block in tx.PendingZoneChanges)
+            {
+                if (!TryReadZoneBlock(em, block.Key, block.Value, out DynamicBuffer<ZoneCell> live)) continue;
+
+                foreach (var cell in block.Value.Cells)
+                {
+                    ZoneCellChange change = cell.Value;
+                    if (live[cell.Key].m_Zone.m_Index != change.After.m_Zone.m_Index) continue;
+
+                    if (!tx.ZoneChanges.TryGetValue(block.Key, out ZoneBlockSnapshot committed) ||
+                        committed.Size.x != block.Value.Size.x || committed.Size.y != block.Value.Size.y)
+                    {
+                        committed = new ZoneBlockSnapshot { Size = block.Value.Size };
+                        tx.ZoneChanges[block.Key] = committed;
+                    }
+
+                    if (committed.Cells.TryGetValue(cell.Key, out ZoneCellChange earlier) &&
+                        earlier.After.m_Zone.m_Index == change.Before.m_Zone.m_Index)
+                    {
+                        change.Before = earlier.Before;
+                    }
+
+                    if (change.Before.m_Zone.m_Index == change.After.m_Zone.m_Index)
+                        committed.Cells.Remove(cell.Key);
+                    else
+                        committed.Cells[cell.Key] = change;
+                }
+
+                if (tx.ZoneChanges.TryGetValue(block.Key, out ZoneBlockSnapshot result) && result.Cells.Count == 0)
+                    tx.ZoneChanges.Remove(block.Key);
+            }
+            tx.PendingZoneChanges.Clear();
+        }
+
+        private static bool TryReadZoneBlock(EntityManager em, Entity entity, ZoneBlockSnapshot snapshot,
+            out DynamicBuffer<ZoneCell> cells, bool readOnly = true)
+        {
+            cells = default;
+            if (entity == Entity.Null || !em.Exists(entity) || em.HasComponent<Deleted>(entity) ||
+                !em.HasComponent<Block>(entity) || !em.HasBuffer<ZoneCell>(entity))
+            {
+                return false;
+            }
+
+            int2 size = em.GetComponentData<Block>(entity).m_Size;
+            cells = em.GetBuffer<ZoneCell>(entity, isReadOnly: readOnly);
+            return ZoneBlockValidationLogic.ValidateRestore(true, snapshot.Size.x, snapshot.Size.y,
+                size.x, size.y, snapshot.Size.x * snapshot.Size.y, cells.Length) == ZoneRestoreVerdict.Valid;
         }
 
         private static void CaptureTerrainPreApply(
@@ -1328,7 +1367,7 @@ namespace MarqueeDelete
 
                     if (HasNetMutatedInPlace(em, lin.TempEntity, in patch) && !tx.InPlaceNetPatches.ContainsKey(lin.TempEntity))
                     {
-                        tx.InPlaceNetPatches[lin.TempEntity] = patch;
+                        RecordInPlacePatch(em, tx, patch);
                     }
                 }
 
@@ -1390,7 +1429,7 @@ namespace MarqueeDelete
 
                     if (HasNetMutatedInPlace(em, lin.TempEntity, in patch) && !tx.InPlaceNetPatches.ContainsKey(lin.TempEntity))
                     {
-                        tx.InPlaceNetPatches[lin.TempEntity] = patch;
+                        RecordInPlacePatch(em, tx, patch);
                     }
                 }
 
@@ -1499,7 +1538,7 @@ namespace MarqueeDelete
 
                     if (!tx.InPlaceNetPatches.ContainsKey(lin.TempEntity))
                     {
-                        tx.InPlaceNetPatches[lin.TempEntity] = patch;
+                        RecordInPlacePatch(em, tx, patch);
                     }
                 }
             }
@@ -1772,11 +1811,73 @@ namespace MarqueeDelete
                         {
                             before.IsIncidentalBuildAdjustment = true;
                         }
-                        tx.InPlaceNetPatches[orig] = before;
+                        RecordInPlacePatch(em, tx, before);
                     }
                 }
                 tx.PendingModifiedInPlace.Clear();
             }
+        }
+
+        private static void RecordInPlacePatch(EntityManager em, GlobalUndoTransaction tx, in InPlaceNetRecord patch)
+        {
+            tx.InPlaceNetPatches[patch.Entity] = patch;
+            if (!TryBuildNetRecord(em, patch.Entity, out InPlaceNetRecord after)) return;
+
+            Entity node = patch.MoveNodeEntity != Entity.Null ? patch.MoveNodeEntity : after.IsNode ? patch.Entity : Entity.Null;
+            var expected = new InPlaceNetExpectedState { EntityState = after, Neighbors = ReadLiveNeighborEdges(em, node) };
+            if (patch.MoveNodeEntity != Entity.Null)
+                TryBuildNetRecord(em, patch.MoveNodeEntity, out expected.MovedNodeState);
+            tx.InPlaceNetExpected[patch.Entity] = expected;
+        }
+
+        private static Entity[] ReadLiveNeighborEdges(EntityManager em, Entity node)
+        {
+            if (!IsAlivePermanent(em, node) || !em.HasBuffer<ConnectedEdge>(node)) return null;
+            DynamicBuffer<ConnectedEdge> buffer = em.GetBuffer<ConnectedEdge>(node, isReadOnly: true);
+            var edges = new HashSet<Entity>();
+            for (int i = 0; i < buffer.Length; i++)
+            {
+                Entity edge = buffer[i].m_Edge;
+                if (IsAlivePermanent(em, edge)) edges.Add(edge);
+            }
+            return EntityOrder.Sorted(edges).ToArray();
+        }
+
+        private static bool MatchesRoadState(EntityManager em, Entity entity, in InPlaceNetRecord expected)
+        {
+            return IsAlivePermanent(em, entity) && em.HasComponent<PrefabRef>(entity) &&
+                   em.HasComponent<Edge>(entity) == expected.HasEdge &&
+                   em.HasComponent<NetNode>(entity) == expected.IsNode &&
+                   em.HasComponent<Curve>(entity) == expected.HasCurve &&
+                   HasSameOwner(em, expected, entity) &&
+                   !HasNetMutatedInPlace(em, entity, expected);
+        }
+
+        private static bool ValidateInPlacePatches(EntityManager em, GlobalUndoTransaction tx, bool beforeFirstWrite)
+        {
+            foreach (var entry in tx.InPlaceNetPatches)
+            {
+                InPlaceNetRecord patch = entry.Value;
+                if (!tx.InPlaceNetExpected.TryGetValue(entry.Key, out InPlaceNetExpectedState expected) ||
+                    !MatchesRoadState(em, entry.Key, expected.EntityState) ||
+                    (patch.MoveNodeEntity != Entity.Null &&
+                     !MatchesRoadState(em, patch.MoveNodeEntity, expected.MovedNodeState)))
+                    return false;
+
+                Entity node = patch.MoveNodeEntity != Entity.Null ? patch.MoveNodeEntity : patch.IsNode ? entry.Key : Entity.Null;
+                if (node == Entity.Null) continue;
+
+                Entity[] current = ReadLiveNeighborEdges(em, node);
+                if (current == null || expected.Neighbors == null)
+                {
+                    if (current != expected.Neighbors || patch.RequireSingleConnectedEdge) return false;
+                    continue;
+                }
+                var allowed = new HashSet<Entity>(expected.Neighbors);
+                if (!allowed.IsSupersetOf(current)) return false;
+                if (beforeFirstWrite && !allowed.SetEquals(current)) return false;
+            }
+            return true;
         }
 
         private static bool HasNetMutatedInPlace(EntityManager em, Entity entity, in InPlaceNetRecord before)
@@ -1828,8 +1929,10 @@ namespace MarqueeDelete
 
             if (before.HasCurve && em.HasComponent<Curve>(entity))
             {
-                Bezier4x3 liveCurve = em.GetComponentData<Curve>(entity).m_Bezier;
-                if (math.distancesq(liveCurve.a, before.Curve.a) > 1e-4f ||
+                Curve live = em.GetComponentData<Curve>(entity);
+                Bezier4x3 liveCurve = live.m_Bezier;
+                if (math.abs(live.m_Length - before.CurveLength) > 0.01f ||
+                    math.distancesq(liveCurve.a, before.Curve.a) > 1e-4f ||
                     math.distancesq(liveCurve.b, before.Curve.b) > 1e-4f ||
                     math.distancesq(liveCurve.c, before.Curve.c) > 1e-4f ||
                     math.distancesq(liveCurve.d, before.Curve.d) > 1e-4f)
@@ -1965,23 +2068,11 @@ namespace MarqueeDelete
                 }
 
                 Entity prefab = em.HasComponent<PrefabRef>(e) ? em.GetComponentData<PrefabRef>(e).m_Prefab : Entity.Null;
-                float3 pos = float3.zero;
-                if (em.HasComponent<Game.Objects.Transform>(e))
-                {
-                    pos = em.GetComponentData<Game.Objects.Transform>(e).m_Position;
-                }
-                else if (em.HasComponent<Curve>(e))
-                {
-                    Bezier4x3 c = em.GetComponentData<Curve>(e).m_Bezier;
-                    pos = 0.125f * c.a + 0.375f * c.b + 0.375f * c.c + 0.125f * c.d;
-                }
-
                 tx.CreatedEntitySet.Add(e);
                 tx.CreatedEntities.Add(new CreatedEntityRecord
                 {
                     Entity = e,
                     Prefab = prefab,
-                    Position = pos,
                     HasOwner = hasOwner,
                     OwnerEntity = ownerEntity,
                 });
@@ -2144,7 +2235,8 @@ namespace MarqueeDelete
                 : 0;
             m_FinishedNotice = "UndoStopped";
 
-            ClearActiveReplayState(deletionUndo, clearHistory: false);
+            RetainUnselectedCategories();
+            ClearActiveReplayState(deletionUndo, clearHistory: false, clearPendingRefresh: false);
             RefreshIdleNotice();
             return true;
         }
@@ -2205,6 +2297,16 @@ namespace MarqueeDelete
             }
 
             GlobalUndoExecutionPhase phase = m_ActivePhases[m_ActivePhaseIndex];
+            if ((m_ActivePhaseIndex == 0 || phase == GlobalUndoExecutionPhase.RestoringInPlaceNets) &&
+                !ValidateInPlacePatches(em, m_ActiveTx, beforeFirstWrite: m_ActivePhaseIndex == 0))
+            {
+                m_ActiveSkippedWork = m_ActiveTotalWork - m_ActiveCompletedWork;
+                MarqueeDeleteToolSystem.AppendStatusLine($"[State: undo-road-conflict, Step: {m_ActiveTx.StepId}, Phase: {phase}]");
+                FailActiveReplay(deletionUndo, "UndoRoadConflict");
+                completed = true;
+                return true;
+            }
+
             switch (phase)
             {
                 case GlobalUndoExecutionPhase.DeletingCreated:
@@ -2348,6 +2450,7 @@ namespace MarqueeDelete
                     ? "UndoSubmittedPartial"
                     : "UndoSubmitted";
 
+            RetainUnselectedCategories();
             ClearActiveReplayState(deletionUndo, clearHistory: false, clearPendingRefresh: false);
             RefreshIdleNotice();
         }
@@ -2362,8 +2465,24 @@ namespace MarqueeDelete
                 : 0;
             m_FinishedNotice = string.IsNullOrEmpty(reason) ? "UndoError" : reason;
 
+            if (m_ActiveUsingDeletionUndo && deletionUndo != null && deletionUndo.HasActiveUndo)
+                deletionUndo.StopActiveUndo();
+            RetainUnselectedCategories();
             ClearActiveReplayState(deletionUndo, clearHistory: false, clearPendingRefresh: false);
             RefreshIdleNotice();
+        }
+
+        private void RetainUnselectedCategories()
+        {
+            if (m_ActiveTx?.IsBulkDelete != true || m_ActiveMask == UndoAssetMask.All) return;
+
+            var remainder = DeletionUndoManager.KeepDetachedCategories(
+                m_ActiveTx.DeletedSnapshot, UndoAssetMask.All & ~m_ActiveMask);
+            if (remainder == null) return;
+
+            m_ActiveTx.DeletedSnapshot = remainder;
+            m_History.Push(m_ActiveTx);
+            MarkHistoryChanged();
         }
 
         private static bool IsHardProtected(EntityManager em, Entity entity)
@@ -2374,112 +2493,6 @@ namespace MarqueeDelete
                    em.HasComponent<Game.Net.OutsideConnection>(entity) ||
                    em.HasComponent<Game.Objects.ElectricityOutsideConnection>(entity) ||
                    em.HasComponent<Game.Objects.WaterPipeOutsideConnection>(entity);
-        }
-
-        private static bool TryResolveRebuiltCreatedEntity(
-            EntityManager em,
-            in CreatedEntityRecord rec,
-            HashSet<Entity> resolvedClaimed,
-            out Entity resolved)
-        {
-            resolved = Entity.Null;
-            if (rec.Prefab == Entity.Null || !em.Exists(rec.Prefab))
-            {
-                return false;
-            }
-
-            EntityQuery query = em.CreateEntityQuery(new EntityQueryDesc
-            {
-                All = new[] { ComponentType.ReadOnly<PrefabRef>() },
-                None = new[]
-                {
-                    ComponentType.ReadOnly<Deleted>(),
-                    ComponentType.ReadOnly<Temp>(),
-                    ComponentType.ReadOnly<Vehicle>(),
-                    ComponentType.ReadOnly<Creature>(),
-                    ComponentType.ReadOnly<Moving>(),
-                    ComponentType.ReadOnly<Lane>(),
-                },
-            });
-
-            int matchCount = 0;
-            Entity matched = Entity.Null;
-            try
-            {
-                using (NativeArray<Entity> candidates = query.ToEntityArray(Allocator.Temp))
-                {
-                    const float maxDistSq = 0.5f * 0.5f;
-                    for (int i = 0; i < candidates.Length; i++)
-                    {
-                        Entity cand = candidates[i];
-                        if (cand == Entity.Null || !em.Exists(cand) ||
-                            (resolvedClaimed != null && resolvedClaimed.Contains(cand)) ||
-                            IsHardProtected(em, cand))
-                        {
-                            continue;
-                        }
-
-                        if (em.GetComponentData<PrefabRef>(cand).m_Prefab != rec.Prefab)
-                        {
-                            continue;
-                        }
-
-                        if (!rec.HasOwner)
-                        {
-                            if (em.HasComponent<Owner>(cand))
-                            {
-                                continue;
-                            }
-                        }
-                        else
-                        {
-                            if (!em.HasComponent<Owner>(cand) ||
-                                em.GetComponentData<Owner>(cand).m_Owner != rec.OwnerEntity)
-                            {
-                                continue;
-                            }
-                        }
-
-                        float3 candPos;
-                        if (em.HasComponent<Game.Objects.Transform>(cand))
-                        {
-                            candPos = em.GetComponentData<Game.Objects.Transform>(cand).m_Position;
-                        }
-                        else if (em.HasComponent<Curve>(cand))
-                        {
-                            Bezier4x3 c = em.GetComponentData<Curve>(cand).m_Bezier;
-                            candPos = 0.125f * c.a + 0.375f * c.b + 0.375f * c.c + 0.125f * c.d;
-                        }
-                        else
-                        {
-                            continue;
-                        }
-
-                        if (math.distancesq(candPos, rec.Position) > maxDistSq)
-                        {
-                            continue;
-                        }
-
-                        matchCount++;
-                        if (matchCount > 1)
-                        {
-                            return false;
-                        }
-                        matched = cand;
-                    }
-                }
-            }
-            finally
-            {
-                query.Dispose();
-            }
-
-            if (matchCount == 1 && matched != Entity.Null)
-            {
-                resolved = matched;
-                return true;
-            }
-            return false;
         }
 
         private static void ExecuteDeleteCreatedPhase(
@@ -2494,41 +2507,28 @@ namespace MarqueeDelete
             skipped = 0;
             var liveRoots = new List<Entity>(tx.CreatedEntities.Count);
             var parentOwnersToRefresh = new HashSet<Entity>();
-            var resolvedClaimed = new HashSet<Entity>();
-
-            for (int i = 0; i < tx.CreatedEntities.Count; i++)
-            {
-                Entity existing = tx.CreatedEntities[i].Entity;
-                if (existing != Entity.Null && em.Exists(existing) && !em.HasComponent<Deleted>(existing))
-                {
-                    resolvedClaimed.Add(existing);
-                }
-            }
-
             for (int i = 0; i < tx.CreatedEntities.Count; i++)
             {
                 CreatedEntityRecord rec = tx.CreatedEntities[i];
                 Entity target = rec.Entity;
-                if (target == Entity.Null || !em.Exists(target) || em.HasComponent<Deleted>(target))
+                if (target == Entity.Null || !em.Exists(target) || em.HasComponent<Deleted>(target) ||
+                    em.HasComponent<Temp>(target) || IsHardProtected(em, target))
                 {
-                    if (rec.Prefab != Entity.Null && em.Exists(rec.Prefab) &&
-                        TryResolveRebuiltCreatedEntity(em, in rec, resolvedClaimed, out Entity rebuiltEntity))
-                    {
-                        target = rebuiltEntity;
-                    }
-                    else
-                    {
-                        skipped++;
-                        continue;
-                    }
+                    // A lookalike in the same location may belong to a different operation.
+                    skipped++;
+                    continue;
                 }
-                else if (IsHardProtected(em, target))
+
+                bool hasOwner = em.HasComponent<Owner>(target);
+                if (hasOwner != rec.HasOwner ||
+                    (hasOwner && em.GetComponentData<Owner>(target).m_Owner != rec.OwnerEntity) ||
+                    (rec.Prefab != Entity.Null && (!em.HasComponent<PrefabRef>(target) ||
+                        em.GetComponentData<PrefabRef>(target).m_Prefab != rec.Prefab)))
                 {
                     skipped++;
                     continue;
                 }
 
-                resolvedClaimed.Add(target);
                 liveRoots.Add(target);
                 if (rec.HasOwner && rec.OwnerEntity != Entity.Null &&
                     em.Exists(rec.OwnerEntity) && !em.HasComponent<Deleted>(rec.OwnerEntity))
@@ -2583,7 +2583,11 @@ namespace MarqueeDelete
                 }
             }
 
-            submitted = liveRoots.Count;
+            foreach (Entity root in liveRoots)
+            {
+                if (plan.Submitted.Contains(root)) submitted++;
+                else skipped++;
+            }
         }
 
         private static void ExecuteInPlaceNetsPhase(
@@ -2854,42 +2858,36 @@ namespace MarqueeDelete
             restored = 0;
             skipped = 0;
 
-            foreach (var kv in tx.ZoneChanges)
+            foreach (var block in tx.ZoneChanges)
             {
-                ZoneBlockSnapshot snap = kv.Value;
-                Entity blockEnt = snap.BlockEntity;
-                bool exists = blockEnt != Entity.Null && em.Exists(blockEnt) &&
-                              !em.HasComponent<Deleted>(blockEnt) &&
-                              em.HasComponent<Block>(blockEnt) &&
-                              em.HasBuffer<Game.Zones.Cell>(blockEnt);
-
-                int liveSizeX = 0, liveSizeY = 0, liveBufLen = 0;
-                if (exists)
-                {
-                    Block liveBlock = em.GetComponentData<Block>(blockEnt);
-                    liveSizeX = liveBlock.m_Size.x;
-                    liveSizeY = liveBlock.m_Size.y;
-                    liveBufLen = em.GetBuffer<Game.Zones.Cell>(blockEnt, isReadOnly: true).Length;
-                }
-
-                ZoneRestoreVerdict verdict = ZoneBlockValidationLogic.ValidateRestore(
-                    exists,
-                    snap.Size.x, snap.Size.y,
-                    liveSizeX, liveSizeY,
-                    snap.Cells != null ? snap.Cells.Length : 0,
-                    liveBufLen);
-
-                if (verdict != ZoneRestoreVerdict.Valid)
+                Entity blockEnt = block.Key;
+                if (!TryReadZoneBlock(em, blockEnt, block.Value, out DynamicBuffer<ZoneCell> buffer, readOnly: false))
                 {
                     skipped++;
                     continue;
                 }
 
-                DynamicBuffer<Game.Zones.Cell> buf = em.GetBuffer<Game.Zones.Cell>(blockEnt, isReadOnly: false);
-                for (int i = 0; i < snap.Cells.Length; i++)
+                bool changed = false;
+                bool conflict = false;
+                foreach (var entry in block.Value.Cells)
                 {
-                    buf[i] = snap.Cells[i];
+                    ZoneCell cell = buffer[entry.Key];
+                    ZoneCellChange change = entry.Value;
+                    if (cell.m_Zone.m_Index != change.After.m_Zone.m_Index)
+                    {
+                        conflict = true;
+                        continue;
+                    }
+
+                    cell.m_Zone = change.Before.m_Zone;
+                    buffer[entry.Key] = cell;
+                    changed = true;
                 }
+
+                // Progress is measured in blocks. Report a partially restored block as skipped.
+                if (conflict) skipped++;
+                else if (changed) restored++;
+                if (!changed) continue;
 
                 if (!em.HasComponent<Updated>(blockEnt))
                 {
@@ -2899,7 +2897,6 @@ namespace MarqueeDelete
                 {
                     ecb.AddComponent<BatchesUpdated>(blockEnt);
                 }
-                restored++;
             }
         }
 
@@ -3228,7 +3225,7 @@ namespace MarqueeDelete
             m_ZoneTempQuery = GetEntityQuery(
                 ComponentType.ReadOnly<Temp>(),
                 ComponentType.ReadOnly<Block>(),
-                ComponentType.ReadOnly<Game.Zones.Cell>(),
+                ComponentType.ReadOnly<ZoneCell>(),
                 ComponentType.Exclude<Deleted>());
 
             m_BrushTempQuery = GetEntityQuery(

@@ -43,7 +43,7 @@ internal static class HarnessProgram
         Run("scenario 2 (foreign edge spliced during a pause)", ScenarioExternalSpliceBetweenBatches);
         Run("scenario 3 (resume tolerates its own rebuilt edge)", ScenarioResumeToleratesOwnRebuiltEdge);
         Run("scenario 4 (dead-end rebuild is still this undo's own edge)", ScenarioDeadEndRebuildIsRecognised);
-        Run("scenario 5 (no pause: a foreign edge is not noticed - accepted)", ScenarioNoPauseIgnoresForeignEdge);
+        Run("scenario 5 (a foreign edge between uninterrupted batches is refused)", ScenarioNoPauseRefusesForeignEdge);
         Run("scenario 6 (replaced junction at the same spot refuses)", ScenarioReplacedJunctionRefuses);
         Run("scenario 7 (missing verdict on a resume refuses)", ScenarioCacheMissRefusesInsteadOfWriting);
         Run("scenario 8 (a shared dead junction is read once per resume)", ScenarioSharedDeadJunctionIsLookedUpOnce);
@@ -54,7 +54,7 @@ internal static class HarnessProgram
         Run("scenario 13 (stacked endpoints are looked up at their own height)", ScenarioStackedEndpointsAreLookedUpSeparately);
         Run("scenario 14 (a removed rebuild does not excuse two splices)", ScenarioRemovedRebuildDoesNotExcuseTwoSplices);
         Run("scenario 15 (an untouched neighbour keeps the claim for the rebuilt road)", ScenarioPreExistingNeighbourKeepsItsOwnClaim);
-        Run("scenario 16 (strict match outranks a one-ended match)", ScenarioStrictMatchOutranksLooseOne);
+        Run("scenario 16 (a live claim remains reserved after pause)", ScenarioStrictMatchOutranksLooseOne);
         Run("scenario 17 (a spent claim survives another resume)", ScenarioSpentClaimSurvivesAnotherResume);
         Run("scenario 18 (both ends must stand where the recorded segment stood)", ScenarioGeometryNeedsBothEnds);
         Run("scenario 19 (atomic 1-frame BuildingUnit with SubNet, node-only portal, ParentMesh, CompositionFlags, upgrade)", ScenarioAtomicBuildingUnitSingleFrame);
@@ -63,7 +63,7 @@ internal static class HarnessProgram
         Run("scenario 22 (Attached edge outside parent SubNet buffer is captured standalone)", ScenarioAttachedEdgeOutsideSubNetNotDropped);
         Run("scenario 23 (pre-frozen batched capture preserves unmutated state and skips unsubmitted batches)", ScenarioPreFrozenBatchedCapture);
         Run("scenario 24 (non-physical ServiceUpgrade without Transform captures and restores)", ScenarioNonPhysicalServiceUpgrade);
-        Run("scenario 25 (composite SubObject SubNet and SubArea defer across Boundary until SubObjectSystem spawns SubObject)", ScenarioCompositeSubObjectSubs);
+        Run("scenario 25 (composite SubObject SubNet and SubArea defer across Boundary until SubObjectSystem spawns SubObject)", () => ScenarioCompositeSubObjectSubs());
         Run("scenario 26 (ground SubNet keeps ParentMesh -1, omits spurious FreeHeight, and queues connection refresh)", ScenarioGroundSubNetAndConnectionRefresh);
         Run("scenario 27 (oversized batched capture caps PrepareBatchedCapture and prioritizes roads/buildings over trees)", ScenarioMegaBatchPrioritizesNetsAndBuildings);
         Run("scenario 28 (uninterrupted boundary node drift snaps curve, cross-batch road binds rebuilt junction, driveway omits DisableMerge)", ScenarioBoundaryDriftAndCrossBatchJunctionBinding);
@@ -73,16 +73,26 @@ internal static class HarnessProgram
         Run("scenario 32 (MarqueeDeleteUndoSystem cleans up orphaned permanent CourseSplitSystem carriers only during/after undo)", ScenarioMarqueeDeleteUndoSystemCarrierCleanup);
         Run("scenario 33 (ground terrain adjust, self-loop flags, inline/deferred upgrade prefab SubNets, non-inverting LHT upgrade flip, invalid SubNet skip accounting)", ScenarioPrefabSubNetEdgeCases);
         Run("scenario 34 (global undo Combine straight extension shrinks in-place without delete/rebuild)", ScenarioGlobalUndoCombineShrinkInPlace);
-        Run("scenario 35 (global undo Replace adjacent road restores in-place and deletes only new branch)", ScenarioGlobalUndoReplaceAdjacentInPlace);
+        Run("scenario 35 (global undo Replace adjacent road restores in-place and deletes only new branch)", () => ScenarioGlobalUndoReplaceAdjacentInPlace());
         Run("scenario 36 (global undo Split mid-segment T-junction preserves both halves and deletes only new branch)", ScenarioGlobalUndoSplitPreservesHalves);
         Run("scenario 37 (global undo Split with auto-demolished roadside building preserves halves and restores building)", ScenarioGlobalUndoSplitWithAutoDemolishedBuilding);
         Run("scenario 38 (global undo Combine skips shrinking when later road attaches to far node)", ScenarioGlobalUndoCombineTopologySafetyGuard);
         Run("scenario 39 (global undo Combine into pre-existing intersection falls back to Delete+Rebuild)", ScenarioGlobalUndoCombineExistingIntersectionFallback);
         Run("scenario 40 (global undo Node Replace remaps adjacent endpoints and replay refuses unrelated Edge rewiring)", ScenarioGlobalUndoNodeReplaceRemapAndRewireGuard);
-        Run("scenario 41 (global undo Build->Bulldoze->Undo Bulldoze->Undo Build resolves rebuilt entity uniquely)", ScenarioGlobalUndoRebuiltCreatedEntityResolution);
+        Run("scenario 41 (global undo preserves unverified replacement entities)", ScenarioGlobalUndoPreservesUnverifiedReplacement);
+
+        Run("scenario 42 (zoning undo keeps untouched cells and intervening changes)", ScenarioGlobalUndoZoneConflicts);
+        Run("scenario 43 (a second selective undo handles only the other category)", ScenarioGlobalUndoKeepsUnselectedCategories);
+
+        Run("scenario 44 (identical boundary drift is accepted after pause)", ScenarioBoundaryDriftAfterPause);
+        Run("scenario 45 (stopping retains submitted building access refresh)", () => ScenarioCompositeSubObjectSubs(stop: true));
+
+        Run("scenario 46 (a road conflict is checked before deleting the new branch)", () => ScenarioGlobalUndoReplaceAdjacentInPlace(conflict: true));
+
+        Run("scenario 47 (shared road access nodes and fixed anchors keep coherent heights)", ScenarioSharedTerrainAdjustedEndpoints);
 
         Console.WriteLine(s_Failures == 0
-            ? "Undo harness: 41 scenarios, " + s_Checks + " checks passed"
+            ? "Undo harness: 47 scenarios, " + s_Checks + " checks passed"
             : "Undo harness: " + s_Failures + " of " + s_Checks + " checks failed");
         return s_Failures == 0 ? 0 : 1;
     }
@@ -506,11 +516,7 @@ internal static class HarnessProgram
         Check(LastAuditContains("NetVerdictMiss: 0"), "scenario 4: the resumed verdicts covered every segment (" + LastAuditLine() + ")");
     }
 
-    // 5. No pause: the second batch checks junction positions only and never reads edge identities,
-    //    so a road the player spliced between batches is not noticed and the segment is submitted
-    //    anyway. That is the trade the user accepted for stability. This scenario records the current
-    //    behaviour; passing it does not mean the splice was handled.
-    private static void ScenarioNoPauseIgnoresForeignEdge()
+    private static void ScenarioNoPauseRefusesForeignEdge()
     {
         Fixture fx = Build();
         EntityManager em = fx.Em;
@@ -529,10 +535,10 @@ internal static class HarnessProgram
 
         var rest = new List<Entity>();
         RunToCompletion(em, manager, rest);
-        Check(rest.Count == 1, "scenario 5: the second segment is submitted although a foreign edge was spliced in");
-        Check(LastAuditContains("Restored: 2"), "scenario 5: both segments counted as restored (" + LastAuditLine() + ")");
-        Check(LastAuditContains("NetIdentityRejected: 0"),
-            "scenario 5: identity is not consulted without a pause (accepted trade-off, not a safety claim)");
+        Check(rest.Count == 0, "scenario 5: the foreign connection prevents the second submission");
+        Check(LastAuditContains("Restored: 1"), "scenario 5: the prior restore remains (" + LastAuditLine() + ")");
+        Check(LastAuditContains("NetIdentityRejected: 1"),
+            "scenario 5: the rejected junction is counted");
     }
 
     // 6. The player demolishes the shared junction and builds a new one in its place with a road of
@@ -722,9 +728,9 @@ internal static class HarnessProgram
         Check(!completedAfterResume, "scenario 9: one segment is still left after the resumed batch");
         ReplayBarrier(em, resumed);
 
-        // Only now does the player drag the junction the last segment would join, two metres along.
+        // Only now does the player drag the junction beyond the allowed boundary drift.
         Game.Net.Node moved = em.GetComponentData<Game.Net.Node>(nodeD);
-        moved.m_Position = new float3(302f, 0f, 0f);
+        moved.m_Position = new float3(305f, 0f, 0f);
         em.Set(nodeD, moved);
 
         EntityCommandBuffer refused = StepOnce(em, manager, out _);
@@ -1165,8 +1171,8 @@ internal static class HarnessProgram
 
         Check(manager.CancelActiveUndo(), "scenario 16: the restore pauses");
 
-        // Both rebuilt roads are removed, so only the pending segment stands at A. The road spliced in
-        // from A to B is this undo's own shape, and either record could claim it.
+        // Live validation already identified the first rebuilt road. Removing it must not release
+        // that record's claim when the resume pass looks for the second road.
         DeleteSegment(em, rebuiltFirst[0]);
         DeleteSegment(em, rebuiltLater[0]);
         Entity foreign = MakeEdgeWithLength(em, 30, prefab, nodeA, nodeB, 100f);
@@ -1179,14 +1185,13 @@ internal static class HarnessProgram
         Check(LastAuditContains("NetIdentityRejected: 0"),
             "scenario 16: no segment is stopped by the foreign road (" + LastAuditLine() + ")");
 
-        // Which record was awarded the road is the point of the tier order, and the claim list is the
-        // only place that records it: the one-ended record must come away empty.
+        // The first record keeps its live claim. The exact-pair record receives the A-B edge.
         Entity[] claims = ReadClaims(manager);
         Check(claims != null && claims.Length == 2,
             "scenario 16: both emitted records have a claim slot (" + (claims == null ? "no snapshot" : claims.Length.ToString()) + ")");
         if (claims != null && claims.Length == 2)
         {
-            Check(claims[0] == Entity.Null, "scenario 16: the one-ended record takes nothing (" + claims[0] + ")");
+            Check(claims[0] == rebuiltFirst[0], "scenario 16: the first record keeps its live claim");
             Check(claims[1] == foreign, "scenario 16: the exact record takes the foreign road (" + claims[1] + ")");
         }
     }
@@ -1803,7 +1808,7 @@ internal static class HarnessProgram
     // 25. Composite SubObject SubNets & SubAreas defer across a Boundary so FindOwnersSystem2 cannot
     //     strip their OwnerDefinition before SubObjectSystem spawns the SubObject; once the live
     //     SubObject exists, they emit directly with CreationDefinition.m_Owner = liveSubObj.
-    private static void ScenarioCompositeSubObjectSubs()
+    private static void ScenarioCompositeSubObjectSubs(bool stop = false)
     {
         var em = new EntityManager();
         Entity bldPrefab = MakeObjectPrefab(em, 5700);
@@ -1858,6 +1863,15 @@ internal static class HarnessProgram
         Check(ReadEmittedComponents<Game.Tools.OwnerDefinition>(ecb1).Count == 0,
             "scenario 25: does not emit SubObjectSubs before SubObject exists");
 
+        if (stop)
+        {
+            Check(manager.StopActiveUndo(), "stopping after the building command succeeds");
+            var refresh = new List<UndoBuildingRefreshTarget>();
+            Check(manager.TryConsumeConnectionRefresh(refresh, null) && refresh.Count == 1 &&
+                refresh[0].Position.Equals(new float3(50f, 0f, 50f)) && refresh[0].Prefab == bldPrefab, "stop preserves refresh for the submitted building");
+            return;
+        }
+
         // Simulate GenerateObjectsSystem + SubObjectSystem spawning the live building and SubObject.
         Entity liveBld = em.Make(7200);
         em.AddComponentData(liveBld, new Game.Prefabs.PrefabRef { m_Prefab = bldPrefab });
@@ -1895,7 +1909,8 @@ internal static class HarnessProgram
         float3 bldPos = new float3(30f, 0f, 40f);
         em.AddComponentData(bld, new Game.Prefabs.PrefabRef { m_Prefab = bldPrefab });
         em.AddComponentData(bld, new Game.Objects.Transform { m_Position = bldPos, m_Rotation = quaternion.identity });
-        em.AddComponentData(bld, new Game.Buildings.Building());
+        Entity street = em.Make(7202);
+        em.AddComponentData(bld, new Game.Buildings.Building { m_RoadEdge = street });
 
         Entity snA = MakeJunctionAt(em, 7210, bldPos);
         Entity snB = MakeJunctionAt(em, 7211, bldPos + new float3(4f, 0f, 0f));
@@ -1933,11 +1948,27 @@ internal static class HarnessProgram
         }
 
         Check(manager.HasPendingConnectionRefresh, "scenario 26: connection refresh queued after building restore");
-        var bldPositions = new List<float3>();
+        var bldPositions = new List<UndoBuildingRefreshTarget>();
         var netPositions = new List<float3>();
-        Check(manager.TryConsumeConnectionRefresh(bldPositions, netPositions) && bldPositions.Count == 1 && bldPositions[0].Equals(bldPos),
+        Check(manager.TryConsumeConnectionRefresh(bldPositions, netPositions) && bldPositions.Count == 1 && bldPositions[0].Position.Equals(bldPos) && bldPositions[0].Prefab == bldPrefab && bldPositions[0].OriginalRoadEdge == street,
             "scenario 26: consumed refresh list contains restored building position");
         Check(!manager.HasPendingConnectionRefresh, "scenario 26: refresh queue clears after consumption");
+
+        var blocked = new EntityManager();
+        Entity blockedPrefab = MakeObjectPrefab(blocked, 5700);
+        Entity blockedBuilding = blocked.Make(7300);
+        blocked.AddComponentData(blockedBuilding, new Game.Prefabs.PrefabRef { m_Prefab = blockedPrefab });
+        blocked.AddComponentData(blockedBuilding, new Game.Objects.Transform { m_Position = bldPos, m_Rotation = quaternion.identity });
+        blocked.AddComponentData(blockedBuilding, new Game.Buildings.Building());
+        var blockedRoots = new HashSet<Entity> { blockedBuilding };
+        var blockedPlan = new DeletionPlan(blockedRoots, blockedRoots, new HashSet<Entity>(), new HashSet<Entity>(), new HashSet<Entity>());
+        DeletionUndoManager blockedUndo = Capture(blocked, blockedPlan);
+        // Leave the original on the lot so the restore skips it as occupied.
+        Check(blockedUndo.StartUndo(UndoAssetMask.Buildings), "scenario 26: occupied-lot undo starts");
+        EntityCommandBuffer skipped = StepOnce(blocked, blockedUndo, out bool finishedSkipped);
+        Check(finishedSkipped && ReadEmittedComponents<Game.Tools.ObjectDefinition>(skipped).Count == 0 &&
+              !blockedUndo.HasPendingConnectionRefresh,
+            "scenario 26: an occupied lot does not queue a refresh for an unrelated live building");
     }
 
     // 27. Selections larger than MaxEntitiesPerSnapshot (8,000) must bound PrepareBatchedCapture work
@@ -1992,7 +2023,7 @@ internal static class HarnessProgram
 
         var fullPlan = new DeletionPlan(allRoots, new HashSet<Entity>(allRoots), new HashSet<Entity>(), new HashSet<Entity>(allRoots), new HashSet<Entity>(allRoots));
         var manager = new DeletionUndoManager();
-        manager.PrepareBatchedCapture(em, fullPlan);
+        Check(manager.PrepareBatchedCapture(em, fullPlan), "scenario 27: the preflight identifies the undo capacity limit");
 
         Check(manager.FrozenCaptureWeightForTest == DeletionUndoManager.MaxEntitiesPerSnapshot &&
               manager.FrozenCaptureRootsForTest == DeletionUndoManager.MaxEntitiesPerSnapshot,
@@ -2019,6 +2050,8 @@ internal static class HarnessProgram
             "scenario 27: all " + netCount + " networks and " + bldCount + " buildings survive snapshot cap (" + uiSnap.Counts.Networks + " nets, " + uiSnap.Counts.Buildings + " blds)");
         Check(uiSnap.NextCount == DeletionUndoManager.MaxEntitiesPerSnapshot,
             "scenario 27: total snapshot count respects MaxEntitiesPerSnapshot (" + uiSnap.NextCount + ")");
+        Check(uiSnap.NotCapturedCount == treeCount + bldCount + netCount - DeletionUndoManager.MaxEntitiesPerSnapshot,
+            "scenario 27: each capacity omission appears in the not-captured count");
     }
 
     // 28. Uninterrupted undo accepts CS2 boundary node geometry drift (e.g. 1.2m) and snaps the rebuilt
@@ -2462,21 +2495,29 @@ internal static class HarnessProgram
 
         Entity orphanPerm = em.Make(9600);
         em.AddComponentData(orphanPerm, new Game.Tools.CreationDefinition { m_Flags = Game.Tools.CreationFlags.Permanent });
+        em.AddComponentData(orphanPerm, new UndoRestoreCarrier());
 
         Entity activeUpdated = em.Make(9601);
         em.AddComponentData(activeUpdated, new Game.Tools.CreationDefinition { m_Flags = Game.Tools.CreationFlags.Permanent });
+        em.AddComponentData(activeUpdated, new UndoRestoreCarrier());
         em.AddComponentData(activeUpdated, new Game.Common.Updated());
 
         Entity tempCarrier = em.Make(9602);
         em.AddComponentData(tempCarrier, new Game.Tools.CreationDefinition { m_Flags = Game.Tools.CreationFlags.Permanent });
+        em.AddComponentData(tempCarrier, new UndoRestoreCarrier());
         em.AddComponentData(tempCarrier, new Game.Tools.Temp());
 
         Entity alreadyDeleted = em.Make(9603);
         em.AddComponentData(alreadyDeleted, new Game.Tools.CreationDefinition { m_Flags = Game.Tools.CreationFlags.Permanent });
+        em.AddComponentData(alreadyDeleted, new UndoRestoreCarrier());
         em.AddComponentData(alreadyDeleted, new Game.Common.Deleted());
 
         Entity nonPermanent = em.Make(9604);
         em.AddComponentData(nonPermanent, new Game.Tools.CreationDefinition { m_Flags = Game.Tools.CreationFlags.None });
+        em.AddComponentData(nonPermanent, new UndoRestoreCarrier());
+
+        Entity foreign = em.Make(9606);
+        em.AddComponentData(foreign, new Game.Tools.CreationDefinition { m_Flags = Game.Tools.CreationFlags.Permanent });
 
         // Idle frame before any undo: must NOT touch orphanPerm.
         undoSys.UpdateForTest();
@@ -2499,7 +2540,7 @@ internal static class HarnessProgram
             }
         }
         Check(deleted1.Count == 1 && deleted1[0] == orphanPerm,
-            "scenario 32: marks only orphaned Permanent carrier Deleted (ignores Updated/Temp/Deleted/non-Permanent)");
+            "scenario 32: marks only the mod-owned orphan Deleted and preserves untagged foreign carriers");
 
         // Simulate ClearSystem removing orphanPerm, then exhaust the remaining 3 post-undo frames.
         em.DestroyEntity(orphanPerm);
@@ -2514,6 +2555,7 @@ internal static class HarnessProgram
         // Spawn another orphan after the 4-frame window has expired: idle system must not scan/delete it.
         Entity lateOrphan = em.Make(9605);
         em.AddComponentData(lateOrphan, new Game.Tools.CreationDefinition { m_Flags = Game.Tools.CreationFlags.Permanent });
+        em.AddComponentData(lateOrphan, new UndoRestoreCarrier());
         undoSys.UpdateForTest();
         Check(barrier.CurrentBuffer == null, "scenario 32: zero-cost idle state ignores late entity after cleanup window expires");
     }
@@ -2635,6 +2677,9 @@ internal static class HarnessProgram
             // Curve 0: non-inverting LHT keeps curve direction (a.x = 20, d.x = 26), terrain at x=20 is 12.0 + 0.5 local = 12.5!
             Check(math.abs(courses[0].m_Curve.a.x - 20f) < 1e-4f && math.abs(courses[0].m_Curve.a.y - 12.5f) < 1e-4f,
                 "scenario 33 (inline): ground-following AdjustPosition samples terrain (12.0) + localCurve.a.y (0.5) = 12.5 without inverting");
+            Check(courses[0].m_StartPosition.m_Position.Equals(courses[0].m_Curve.a) &&
+                  courses[0].m_EndPosition.m_Position.Equals(courses[0].m_Curve.d),
+                "scenario 33 (inline): the road entrance node stays at the terrain-adjusted curve height");
             // Curve 1: self-loop combines IsFirst | IsLast on both endpoints
             var bothFlags = Game.Tools.CoursePosFlags.IsFirst | Game.Tools.CoursePosFlags.IsLast;
             Check((courses[1].m_StartPosition.m_Flags & bothFlags) == bothFlags &&
@@ -2694,8 +2739,10 @@ internal static class HarnessProgram
         var defCourses = ReadEmittedComponents<Game.Tools.NetCourse>(ecbDef3);
         var defCreators = ReadEmittedComponents<Game.Tools.CreationDefinition>(ecbDef3);
         Check(defCreators.Count == 1 && defCreators[0].m_Owner == liveUpgDef &&
-              defCourses.Count == 1 && math.distancesq(defCourses[0].m_StartPosition.m_Position, upg2LiveSnappedPos) < 1e-6f,
-            "scenario 33 (deferred): live-owner SubObjectUnit binds liveUpgDef and uses its live Transform");
+              defCourses.Count == 1 && math.distancesq(defCourses[0].m_StartPosition.m_Position.xz, upg2LiveSnappedPos.xz) < 1e-6f &&
+              math.abs(defCourses[0].m_StartPosition.m_Position.y - (10f + upg2LiveSnappedPos.x * 0.1f)) < 1e-4f &&
+              defCourses[0].m_StartPosition.m_Position.Equals(defCourses[0].m_Curve.a),
+            "scenario 33 (deferred): uses the live owner's horizontal placement and the sampled road height");
     }
 
     // -------------------------------------------------------------------------
@@ -2891,7 +2938,7 @@ internal static class HarnessProgram
         Check(globalUndo.TryConsumeInPlaceNetRefresh(refreshPos) && refreshPos.Count == 1, "scenario 34: roadside refresh queued");
     }
 
-    private static void ScenarioGlobalUndoReplaceAdjacentInPlace()
+    private static void ScenarioGlobalUndoReplaceAdjacentInPlace(bool conflict = false)
     {
         var em = new EntityManager();
         var globalUndo = new GlobalUndoManager();
@@ -2945,6 +2992,21 @@ internal static class HarnessProgram
         Check(tx.CreatedEntities.Count == 1 && tx.CreatedEntities[0].Entity == tempBranch, "scenario 35: only new branch in CreatedEntities");
         Check(tx.DeletedCount == 0, "scenario 35: replaced adjacent road excluded from DeletedSnapshot");
         Check(tx.InPlaceNetPatches.Count == 1 && tx.InPlaceNetPatches.ContainsKey(tempAdjPrime), "scenario 35: InPlaceNetPatch recorded on tempAdjPrime");
+
+        if (conflict)
+        {
+            var laterCurve = bentBezier;
+            laterCurve.b.z = 5f;
+            em.Set(tempAdjPrime, new Game.Net.Curve { m_Bezier = laterCurve, m_Length = 102f });
+            Check(globalUndo.StartOrResumeUndo(UndoAssetMask.All, delUndo), "scenario 46: undo starts");
+            ReplayGlobalUndoToCompletion(em, globalUndo, delUndo, terrainSys);
+            Check(!em.HasComponent<Game.Common.Deleted>(tempBranch), "scenario 46: preflight keeps the branch");
+            Check(em.GetComponentData<Game.Net.Curve>(tempAdjPrime).m_Bezier.b.z == 5f,
+                "scenario 46: preflight preserves the intervening geometry change");
+            Check(globalUndo.GetSelectiveUiSnapshot(UndoAssetMask.All, delUndo).FinishedNotice == "UndoRoadConflict",
+                "scenario 46: the history reports the road conflict");
+            return;
+        }
 
         Check(globalUndo.StartOrResumeUndo(UndoAssetMask.All, delUndo), "scenario 35: undo starts");
         ReplayGlobalUndoToCompletion(em, globalUndo, delUndo, terrainSys);
@@ -3186,8 +3248,8 @@ internal static class HarnessProgram
             "scenario 38: tempCombined was NOT shrunk");
         Check(!em.HasComponent<Game.Common.Deleted>(edgeLater), "scenario 38: later road untouched");
         SelectiveUndoUiSnapshot ui = globalUndo.GetSelectiveUiSnapshot(UndoAssetMask.All, delUndo);
-        Check(ui.FinishedSkippedCount == 1 && ui.FinishedNotice == "UndoSubmittedPartial",
-            "scenario 38: reports skipped=1 and UndoSubmittedPartial");
+        Check(ui.FinishedSkippedCount == 1 && ui.FinishedNotice == "UndoRoadConflict",
+            "scenario 38: reports a later road conflict");
     }
 
     private static void ScenarioGlobalUndoCombineExistingIntersectionFallback()
@@ -3374,9 +3436,9 @@ internal static class HarnessProgram
             "scenario 40: node c2 NOT moved when comb2 endpoints changed externally");
     }
 
-    private static void ScenarioGlobalUndoRebuiltCreatedEntityResolution()
+    private static void ScenarioGlobalUndoPreservesUnverifiedReplacement()
     {
-        // Part A: Build B_orig -> Bulldoze B_orig -> Undo Bulldoze (spawns B_rebuilt) -> Undo Build (deletes B_rebuilt)
+        // The creation command alone does not establish the live replacement entity identity.
         var em = new EntityManager();
         var globalUndo = new GlobalUndoManager();
         var delUndo = new DeletionUndoManager();
@@ -3448,15 +3510,15 @@ internal static class HarnessProgram
         em.AddComponentData(bRebuilt, new Game.Buildings.Building());
         em.AddComponentData(bRebuilt, new Game.Objects.Transform { m_Position = pos, m_Rotation = quaternion.identity });
 
-        // 4. Undo #2: Undo Build -> resolves B_rebuilt and deletes it with skipped == 0
+        // The next undo may not delete a replacement based on its location and prefab.
         Check(globalUndo.StartOrResumeUndo(UndoAssetMask.All, delUndo), "scenario 41: Undo #2 starts");
         ReplayGlobalUndoToCompletion(em, globalUndo, delUndo, terrainSys);
 
-        Check(em.HasComponent<Game.Common.Deleted>(bRebuilt),
-            "scenario 41: Undo #2 resolves and deletes B_rebuilt");
+        Check(!em.HasComponent<Game.Common.Deleted>(bRebuilt),
+            "scenario 41: Undo #2 preserves the unverified replacement");
         SelectiveUndoUiSnapshot ui1 = globalUndo.GetSelectiveUiSnapshot(UndoAssetMask.All, delUndo);
-        Check(ui1.FinishedSkippedCount == 0 && ui1.FinishedRestoredCount == 1 && ui1.FinishedNotice == "UndoSubmitted",
-            "scenario 41: Undo #2 reports skipped == 0 and restored == 1");
+        Check(ui1.FinishedSkippedCount == 1 && ui1.FinishedRestoredCount == 0 && ui1.FinishedNotice == "UndoSubmittedPartial",
+            "scenario 41: Undo #2 reports the missing original");
 
         // Part B: Negative test — un-rebuilt B_orig2 skips cleanly without deleting unrelated building
         var em2 = new EntityManager();
@@ -3473,12 +3535,12 @@ internal static class HarnessProgram
         em2.AddComponentData(bOrig2, new Game.Objects.Transform { m_Position = new float3(100f, 0f, 20f), m_Rotation = quaternion.identity });
         em2.AddComponentData(bOrig2, new Game.Tools.Temp { m_Original = Entity.Null, m_Flags = Game.Tools.TempFlags.Create });
 
-        // Unrelated building with same prefab at a different location (200, 0, 20)
+        // An unrelated, unique building with the same prefab at the exact same location.
         Entity bUnrelated = em2.Make(501);
         em2.AddComponentData(bUnrelated, new Game.Prefabs.PrefabRef { m_Prefab = prefab2 });
         em2.AddComponentData(bUnrelated, new Game.Objects.Object());
         em2.AddComponentData(bUnrelated, new Game.Buildings.Building());
-        em2.AddComponentData(bUnrelated, new Game.Objects.Transform { m_Position = new float3(200f, 0f, 20f), m_Rotation = quaternion.identity });
+        em2.AddComponentData(bUnrelated, new Game.Objects.Transform { m_Position = new float3(100f, 0f, 20f), m_Rotation = quaternion.identity });
 
         UnityEngine.Time.frameCount = 2100;
         gu2.OnPreApply(em2, toolSys, terrainSys, du2, tq2, zq2, bq2);
@@ -3543,4 +3605,156 @@ internal static class HarnessProgram
         SelectiveUndoUiSnapshot ui3 = gu3.GetSelectiveUiSnapshot(UndoAssetMask.All, du3);
         Check(ui3.FinishedSkippedCount == 1, "scenario 41 (ambiguous): reports skipped == 1");
     }
+    private static void ScenarioGlobalUndoZoneConflicts()
+    {
+        var em = new EntityManager();
+        var globalUndo = new GlobalUndoManager();
+        var deletionUndo = new DeletionUndoManager();
+        var tools = new Game.Tools.ToolSystem { activeTool = new Game.Tools.ToolBaseSystem { toolID = "Zone Tool" } };
+        CreateGlobalUndoQueries(em, out var temp, out var zones, out var brush, out var created);
+
+        var block = new Game.Zones.Block { m_Size = new int2(3, 1) };
+        Entity original = em.Make(10);
+        em.AddComponentData(original, block);
+        var live = em.AddBuffer<Game.Zones.Cell>(original);
+        for (int i = 0; i < 3; i++) live.Add(ZoneCell(1));
+
+        Entity preview = em.Make(11);
+        em.AddComponentData(preview, block);
+        em.AddComponentData(preview, new Game.Tools.Temp { m_Original = original });
+        var proposed = em.AddBuffer<Game.Zones.Cell>(preview);
+        proposed.Add(ZoneCell(2));
+        proposed.Add(ZoneCell(2));
+        proposed.Add(ZoneCell(1));
+
+        UnityEngine.Time.frameCount++;
+        globalUndo.OnPreApply(em, tools, null, deletionUndo, temp, zones, brush);
+        live[0] = proposed[0];
+        live[1] = proposed[1];
+        globalUndo.OnPostApply(em, created);
+        globalUndo.FlushOpenStroke();
+
+        live[1] = ZoneCell(3);
+        live[2] = ZoneCell(4);
+        var regraded = live[0];
+        regraded.m_Height = 17;
+        live[0] = regraded;
+
+        Check(globalUndo.StartOrResumeUndo(UndoAssetMask.All, deletionUndo), "scenario 42: zoning undo starts");
+        ReplayGlobalUndoToCompletion(em, globalUndo, deletionUndo, null);
+        Check(live[0].m_Zone.m_Index == 1 && live[0].m_Height == 17, "scenario 42: restores zoning and keeps current height");
+        Check(live[1].m_Zone.m_Index == 3 && live[2].m_Zone.m_Index == 4, "scenario 42: keeps conflicting and untouched cells");
+        Check(globalUndo.GetSelectiveUiSnapshot(UndoAssetMask.All, deletionUndo).FinishedNotice == "UndoSubmittedPartial",
+            "scenario 42: reports the conflict");
+    }
+
+    private static Game.Zones.Cell ZoneCell(ushort index) =>
+        new Game.Zones.Cell { m_Zone = new Game.Zones.ZoneType { m_Index = index } };
+
+    private static void ScenarioGlobalUndoKeepsUnselectedCategories()
+    {
+        Fixture fixture = Build();
+        EntityManager em = fixture.Em;
+        Entity treePrefab = MakeObjectPrefab(em, 5100);
+        Entity tree = em.Make(5101);
+        em.AddComponentData(tree, new Game.Prefabs.PrefabRef { m_Prefab = treePrefab });
+        em.AddComponentData(tree, new Game.Objects.Transform { m_Position = new float3(50f, 0f, 25f), m_Rotation = quaternion.identity });
+        em.AddComponentData(tree, new Game.Objects.Object());
+        em.AddComponentData(tree, new Game.Objects.Tree());
+
+        var deletionUndo = new DeletionUndoManager();
+        var globalUndo = new GlobalUndoManager();
+        var plan = Cascade.Plan(em, new[] { fixture.EdgeAB, tree });
+        globalUndo.PushBulkDelete(deletionUndo.CaptureDetachedSnapshot(em, plan));
+        DeleteSegment(em, fixture.EdgeAB);
+        em.DestroyEntity(tree);
+
+        Check(globalUndo.StartOrResumeUndo(UndoAssetMask.Networks, deletionUndo), "scenario 43: network-only undo starts");
+        var network = new List<Game.Tools.CreationDefinition>();
+        ReplayGlobalUndoToCompletion(em, globalUndo, deletionUndo, null, network);
+        Check(network.Count == 1 && network[0].m_Prefab == fixture.Prefab, "scenario 43: only the road is submitted");
+        Check(!globalUndo.CanUndo(UndoAssetMask.Networks) && globalUndo.CanUndo(UndoAssetMask.Trees),
+            "scenario 43: only trees remain available");
+
+        Check(globalUndo.StartOrResumeUndo(UndoAssetMask.All, deletionUndo), "scenario 43: remaining undo starts");
+        var trees = new List<Game.Tools.CreationDefinition>();
+        ReplayGlobalUndoToCompletion(em, globalUndo, deletionUndo, null, trees);
+        Check(trees.Count == 1 && trees[0].m_Prefab == treePrefab, "scenario 43: only the tree is submitted");
+        Check(globalUndo.HistoryDepth == 0, "scenario 43: consumed categories leave no history entry");
+    }
+
+    private static void ScenarioBoundaryDriftAfterPause()
+    {
+        foreach (bool pause in new[] { false, true })
+        {
+            Fixture fixture = Build();
+            EntityManager em = fixture.Em;
+            DeletionUndoManager manager = Capture(em, fixture.Plan);
+            DeleteSegment(em, fixture.EdgeAB);
+            DeleteSegment(em, fixture.EdgeBC);
+            var end = em.GetComponentData<Game.Net.Node>(fixture.NodeC);
+            end.m_Position += new float3(1f, 0f, 0f);
+            em.Set(fixture.NodeC, end);
+            Check(manager.StartUndo(UndoAssetMask.Networks), "scenario 44: road undo starts");
+            if (pause)
+            {
+                Check(manager.CancelActiveUndo(), "scenario 44: pause before first submission");
+                Check(manager.StartUndo(UndoAssetMask.Networks), "scenario 44: resume against the unchanged junction");
+            }
+            var restored = new List<Entity>();
+            RunToCompletion(em, manager, restored);
+            Check(restored.Count == 2, "scenario 44: both runs reconnect the same two recorded roads");
+        }
+    }
+
+    private static void ScenarioSharedTerrainAdjustedEndpoints()
+    {
+        var em = new EntityManager();
+        Entity buildingPrefab = MakeObjectPrefab(em, 7800);
+        Entity roadPrefab = MakeNetPrefab(em, 7801);
+        em.AddComponentData(roadPrefab, new Game.Prefabs.NetGeometryData());
+        em.Buffer(buildingPrefab,
+            new Game.Prefabs.SubNet
+            {
+                m_Prefab = roadPrefab,
+                m_ParentMesh = new int2(2, -1),
+                m_NodeIndex = new int2(0, 1),
+                m_Curve = StraightLine(new float3(0f, 2f, 0f), new float3(10f, 0.5f, 0f)),
+            },
+            new Game.Prefabs.SubNet
+            {
+                m_Prefab = roadPrefab,
+                m_ParentMesh = new int2(-1, -1),
+                m_NodeIndex = new int2(1, 2),
+                m_Curve = StraightLine(new float3(10f, 1.5f, 0f), new float3(20f, 0f, 0f)),
+            });
+
+        Entity building = em.Make(7820);
+        em.AddComponentData(building, new Game.Prefabs.PrefabRef { m_Prefab = buildingPrefab });
+        em.AddComponentData(building, new Game.Buildings.Building());
+        em.AddComponentData(building, new Game.Objects.Transform { m_Position = new float3(30f, 20f, 40f), m_Rotation = quaternion.identity });
+        var roots = new HashSet<Entity> { building };
+        var manager = Capture(em, new DeletionPlan(roots, roots, new HashSet<Entity>(), new HashSet<Entity>(), new HashSet<Entity>()));
+        em.DestroyEntity(building);
+        Check(manager.StartUndo(UndoAssetMask.Buildings), "scenario 47: the undo starts");
+        var terrainSystem = new Game.Simulation.TerrainSystem
+        {
+            Data = new Game.Simulation.TerrainHeightData { isCreated = true, HeightSampler = p => 20f + (p.x - 30f) * 0.3f }
+        };
+        UnityEngine.Time.frameCount += 5;
+        var buffer = new EntityCommandBuffer();
+        manager.Step(em, buffer, terrainSystem, null, isLeftHandTraffic: false, out _);
+        var courses = ReadEmittedComponents<Game.Tools.NetCourse>(buffer);
+        Check(courses.Count == 2, "scenario 47: both attached roads are submitted");
+        if (courses.Count != 2) return;
+        Check(math.abs(courses[0].m_Curve.a.y - 22f) < 1e-4f &&
+            courses[0].m_StartPosition.m_Position.Equals(courses[0].m_Curve.a),
+            "scenario 47: the mesh anchor retains its original height and the curve endpoint matches it");
+        Check(math.abs(courses[0].m_Curve.d.y - 24f) < 1e-4f &&
+            courses[0].m_EndPosition.m_Position.Equals(courses[0].m_Curve.d) &&
+            courses[1].m_StartPosition.m_Position.Equals(courses[1].m_Curve.a) &&
+            courses[0].m_EndPosition.m_Position.Equals(courses[1].m_StartPosition.m_Position),
+            "scenario 47: the shared ground node uses sampled terrain plus one averaged local offset on both segments");
+    }
+
 }

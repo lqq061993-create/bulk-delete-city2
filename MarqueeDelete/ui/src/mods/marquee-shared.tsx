@@ -355,6 +355,7 @@ const UNDO_NOTICE_FALLBACKS: Record<string, string> = {
     UndoPartial: "Only part of this deletion was recorded (8,000-record snapshot limit).",
     UndoPaused: "Undo paused; deletion is locked until resumed. Click Resume or Undo to continue.",
     UndoWaitingOwner: "Waiting for parent buildings to become ready...",
+    UndoRoadConflict: "Undo stopped because the road network changed. Conflicting road changes were skipped.",
     UndoError: "Undo stopped due to an error; remaining objects were not rebuilt. Reload your save to recover.",
     UndoStalled:
         "Creation requests submitted, but some attached objects were skipped after waiting too long for parent buildings and remain unbuilt. Reload your save to recover; actual rebuilding is not verified.",
@@ -364,6 +365,37 @@ const UNDO_NOTICE_FALLBACKS: Record<string, string> = {
         "Creation requests submitted with omissions (some items were skipped or not recorded). Whether the game rebuilds them depends on simulation and is not verified.",
     UndoStopped: "Undo stopped. The remaining items were not submitted for rebuild.",
 };
+
+export function formatUndoFinishedSummary(
+    undo: UndoUiState,
+    t: (id: string, fallback: string) => string
+): string {
+    const finishedParts: string[] = [];
+    if (undo.finishedNotice) {
+        finishedParts.push(
+            t("MarqueeDelete.UndoFinishedSummary", "Submitted {0} / {1}")
+                .replace("{0}", String(undo.finishedRestoredCount))
+                .replace("{1}", String(undo.finishedTotalCount))
+        );
+        if (undo.finishedNotice === "UndoStopped") {
+            const remainingNotRebuilt = Math.max(
+                0,
+                undo.finishedTotalCount - undo.finishedRestoredCount - undo.finishedSkippedCount
+            );
+            finishedParts.push(
+                `${t("MarqueeDelete.UndoRemainingNotRebuiltLabel", "Remaining not rebuilt")}: ${remainingNotRebuilt}`
+            );
+        }
+        if (undo.finishedSkippedCount > 0) {
+            finishedParts.push(`${t("MarqueeDelete.UndoSkippedLabel", "Skipped")}: ${undo.finishedSkippedCount}`);
+        }
+        if (undo.finishedNotCaptured > 0) {
+            finishedParts.push(`${t("MarqueeDelete.UndoNotCapturedLabel", "Not captured")}: ${undo.finishedNotCaptured}`);
+        }
+    }
+
+    return finishedParts.join(" · ");
+}
 
 export function translateUndoNoticeKey(key: string, t: (id: string, fallback: string) => string): string {
     return t("MarqueeDelete." + key, UNDO_NOTICE_FALLBACKS[key] ?? key);

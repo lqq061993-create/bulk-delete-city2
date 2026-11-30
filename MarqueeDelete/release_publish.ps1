@@ -171,7 +171,10 @@ if ($DryRun) {
 $staged = $false
 $failure = $null
 $restoreFailure = $null
-$uiStage = Join-Path $root 'dist\_ui_stage'
+$localUiStage = Join-Path $root 'dist\_ui_stage'
+$releaseRoot = Join-Path $root ('publish\release-' + [guid]::NewGuid().ToString('N'))
+$stagePath = Join-Path $releaseRoot 'content'
+$uiStage = Join-Path $releaseRoot 'ui'
 
 # Preflight: verification.json is evidence for one specific build (ModHash is that dll's
 # hash, and readable compiles are not deterministic), so starting a release on stale
@@ -213,12 +216,13 @@ try {
         -ShowPattern @('passed', 'Unit tests finished', 'Deletion regression', 'error', 'failed', 'GameMvid')
 
     Write-Host "[4/5] 暂存到 publish/" -ForegroundColor Yellow
-    Invoke-Step -Title "publish.ps1 -Mode NewVersion -DryRun" -FilePath $pwshExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $root 'publish.ps1'), '-Mode', 'NewVersion', '-DryRun') -ShowLast 6
+    Invoke-Step -Title "publish.ps1 -Mode NewVersion -DryRun" -FilePath $pwshExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $root 'publish.ps1'), '-Mode', 'NewVersion', '-DryRun', '-StagePath', $stagePath, '-UiStagePath', $uiStage) -ShowLast 6
     $staged = $true
+    Write-Host ("Staged package     : " + $stagePath)
 
     if ($Upload) {
         Write-Host "[5/5] 上传" -ForegroundColor Yellow
-        Invoke-Step -Title "publish.ps1 -Mode NewVersion" -FilePath $pwshExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $root 'publish.ps1'), '-Mode', 'NewVersion')
+        Invoke-Step -Title "publish.ps1 -Mode NewVersion" -FilePath $pwshExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $root 'publish.ps1'), '-Mode', 'NewVersion', '-UseStaged', '-StagePath', $stagePath)
     } else {
         Write-Host "[5/5] 未上传（未加 -Upload）" -ForegroundColor Yellow
     }
@@ -236,7 +240,7 @@ finally {
         Assert-AllVersions $localVersion
         Invoke-Step -Title "npm run build (restore)" -FilePath "npm" -Arguments @('run', 'build') `
             -WorkingDirectory (Join-Path $root 'ui') `
-            -Environment @{ CSII_USERDATAPATH = $uiStage } -ShowLast 1
+            -Environment @{ CSII_USERDATAPATH = $localUiStage } -ShowLast 1
         Invoke-Step -Title "build.ps1 (restore)" -FilePath $pwshExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $root 'build.ps1')) -ShowLast 2
 
         # 第 3 步的 verify_cecil 把 verification.json 写成了发布版产物（2.6.2 + 发布构建的哈希）。

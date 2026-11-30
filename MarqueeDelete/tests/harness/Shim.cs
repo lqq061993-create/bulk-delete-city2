@@ -184,20 +184,25 @@ namespace Unity.Entities
                 {
                     foreach (Type t in required)
                     {
-                        if (!components.ContainsKey(t)) { ok = false; break; }
+                        if (!components.ContainsKey(StorageType(t))) { ok = false; break; }
                     }
                 }
                 if (ok && excluded != null)
                 {
                     foreach (Type t in excluded)
                     {
-                        if (components.ContainsKey(t)) { ok = false; break; }
+                        if (components.ContainsKey(StorageType(t))) { ok = false; break; }
                     }
                 }
                 if (ok) hits.Add(e);
             }
             return hits;
         }
+        private static Type StorageType(Type componentType) =>
+            typeof(IBufferElementData).IsAssignableFrom(componentType)
+                ? typeof(DynamicBuffer<>).MakeGenericType(componentType)
+                : componentType;
+
         public Dictionary<Type, object> Components(Entity e) => m_Data[e];
         public List<Entity> All => m_Order;
 

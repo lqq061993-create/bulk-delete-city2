@@ -66,7 +66,7 @@
 	<Screenshot Value="Properties/Screenshots/06-global-undo-ingame.jpg" />
 	<Screenshot Value="Properties/Screenshots/07-settings-panel.jpg" />
 	<Tag Value="Code Mod" />
-  <ModVersion Value="2.7.3" />
+  <ModVersion Value="2.7.4" />
 	<GameVersion Value="1.6*" />
-	<ChangeLog>修复车辆行人地表贴花选取与连续撤回问题</ChangeLog>
+	<ChangeLog>优化大片撤回与路网冲突拦截，修复建筑恢复地形对齐及车辆访问连接</ChangeLog>
 </Publish>

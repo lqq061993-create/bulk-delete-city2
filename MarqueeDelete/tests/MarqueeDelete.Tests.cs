@@ -3608,6 +3608,9 @@ namespace MarqueeDelete.Tests
             AssertTrue(UndoRefreshLogic.IsBuildingAdjacentToRoad(centerDistXZ: 60f, boundsDistXZ: 28f, hasNoRoadEdge: true), "UndoRefresh.DisconnectedBuildingExtendedMarginMatches");
             AssertTrue(!UndoRefreshLogic.IsBuildingAdjacentToRoad(centerDistXZ: 60f, boundsDistXZ: 28f, hasNoRoadEdge: false), "UndoRefresh.ConnectedDistantBuildingSkipped");
             AssertTrue(!UndoRefreshLogic.IsBuildingAdjacentToRoad(centerDistXZ: 80f, boundsDistXZ: 45f, hasNoRoadEdge: true), "UndoRefresh.FarDisconnectedBuildingSkipped");
+            AssertTrue(UndoRefreshLogic.IsRestoredBuildingRoadCandidate(60f, 28f, true, 1f), "UndoRefresh.DisconnectedLotFindsSameLevelRoad");
+            AssertTrue(!UndoRefreshLogic.IsRestoredBuildingRoadCandidate(20f, 0f, true, -8f), "UndoRefresh.DisconnectedLotDoesNotUseTunnel");
+            AssertTrue(!UndoRefreshLogic.IsRestoredBuildingRoadCandidate(20f, 0f, true, 8f), "UndoRefresh.DisconnectedLotDoesNotUseOverpass");
 
             // 8. LocalConnect reconciliation math (CreationFlags.Permanent building SubNets <-> permanent streets)
             float pedRadius = UndoRefreshLogic.ComputeLocalConnectRadius(nodeDefaultWidth: 2f, searchDistance: 1f);

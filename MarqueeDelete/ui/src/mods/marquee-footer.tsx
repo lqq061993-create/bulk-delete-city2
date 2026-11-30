@@ -17,6 +17,7 @@ import {
     useMarqueeCardState,
 } from "./bindings";
 import {
+    formatUndoFinishedSummary,
     hslToRgbaCss,
     MarqueeDimensionPill,
     renderRichTooltip,
@@ -369,31 +370,10 @@ export function UndoStatusArea(props: {
         return null;
     }
 
-    const finishedIsAlert = undo.finishedNotice === "UndoError" || undo.finishedNotice === "UndoStalled";
+    const finishedIsAlert = undo.finishedNotice === "UndoError" || undo.finishedNotice === "UndoStalled" ||
+        undo.finishedNotice === "UndoRoadConflict";
     const activeNoticeIsWarn = undo.notice === "UndoWaitingOwner" || undo.notice === "UndoPaused";
-    const finishedParts: string[] = [];
-    if (undo.finishedNotice) {
-        finishedParts.push(
-            t("MarqueeDelete.UndoFinishedSummary", "Submitted {0} / {1}")
-                .replace("{0}", String(undo.finishedRestoredCount))
-                .replace("{1}", String(undo.finishedTotalCount))
-        );
-        if (undo.finishedNotice === "UndoStopped") {
-            const remainingNotRebuilt = Math.max(
-                0,
-                undo.finishedTotalCount - undo.finishedRestoredCount - undo.finishedSkippedCount
-            );
-            finishedParts.push(
-                `${t("MarqueeDelete.UndoRemainingNotRebuiltLabel", "Remaining not rebuilt")}: ${remainingNotRebuilt}`
-            );
-        }
-        if (undo.finishedSkippedCount > 0) {
-            finishedParts.push(`${t("MarqueeDelete.UndoSkippedLabel", "Skipped")}: ${undo.finishedSkippedCount}`);
-        }
-        if (undo.finishedNotCaptured > 0) {
-            finishedParts.push(`${t("MarqueeDelete.UndoNotCapturedLabel", "Not captured")}: ${undo.finishedNotCaptured}`);
-        }
-    }
+    const finishedSummary = formatUndoFinishedSummary(undo, t);
 
     return (
         <React.Fragment>
@@ -402,7 +382,7 @@ export function UndoStatusArea(props: {
                     <div className={styles.undoNoticeRow}>
                         <div className={styles.undoNoticeTextBlock}>
                             <span className={styles.undoNoticeText}>{translateUndoNoticeKey(undo.finishedNotice, t)}</span>
-                            <span className={styles.undoNoticeSub}>{finishedParts.join(" · ")}</span>
+                            <span className={styles.undoNoticeSub}>{finishedSummary}</span>
                         </div>
                         <Button
                             variant="flat"
@@ -760,8 +740,13 @@ export function MarqueeFooter(props: {
             return <div className={styles.infoHintBanner}><span>{t("MarqueeDelete.RoadFacilityRunning", "Applying junction changes. Press Esc to stop.")}</span></div>;
         }
         if (sel.notice.startsWith("facility_result|")) {
-            const [, submitted, skipped] = sel.notice.split("|");
-            return <div className={styles.infoHintBanner}><span>{t("MarqueeDelete.RoadFacilityResult", "Submitted {0} changes. {1} were skipped or stopped.").replace("{0}", submitted).replace("{1}", skipped)}</span></div>;
+            const [, reason, submitted, skipped, pending] = sel.notice.split("|");
+            const summary = t("MarqueeDelete.RoadFacilityResult", "Submitted {0}. Skipped {1} invalid targets. {2} unprocessed.")
+                .replace("{0}", submitted).replace("{1}", skipped).replace("{2}", pending);
+            const status = reason === "blocked"
+                ? t("MarqueeDelete.RoadFacilityBlocked", "Stopped by the compatibility check.")
+                : reason === "cancelled" ? t("MarqueeDelete.RoadFacilityCancelled", "Stopped by the player.") : "";
+            return <div className={styles.infoHintBanner}><span>{status ? `${status} ${summary}` : summary}</span></div>;
         }
         if (sel.notice === "protected") {
             return <div className={styles.importantWarnBanner}>{t("MarqueeDelete.SelectionProtected", "This selection would remove a protected object. Adjust the area or filters.")}</div>;
@@ -778,6 +763,9 @@ export function MarqueeFooter(props: {
         }
         if (sel.notice === "deletion_blocked_compat") {
             return <div className={styles.importantWarnBanner}>{t("MarqueeDelete.DeletionBlockedCompat", isZh ? "当前游戏构建未验证，拆除不可用。" : "This game build is not verified; demolition is unavailable.")}</div>;
+        }
+        if (sel.notice === "undo_capture_limit") {
+            return <div className={styles.importantWarnBanner}>{t("MarqueeDelete.DeletionUndoCaptureLimit", "This selection exceeds the undo snapshot limit. Reduce the area or split the demolition into smaller selections.")}</div>;
         }
         if (sel.notice === "deletion_observe_timeout") {
             return <div className={styles.importantWarnBanner}>{t("MarqueeDelete.DeletionObserveTimeout", isZh ? "等待拆除结果超时，已暂停后续提交。已提交的命令仍可能执行，请检查后再继续。" : "Timed out waiting for demolition results; further submissions are paused.")}</div>;

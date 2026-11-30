@@ -357,7 +357,7 @@ namespace MarqueeDelete
             AddBinding(m_GlobalUndoTrackBulldozeBinding = new ValueBinding<bool>(Group, "globalUndoTrackBulldoze", true));
             AddBinding(m_GlobalUndoTrackUpgradeBinding = new ValueBinding<bool>(Group, "globalUndoTrackUpgrade", true));
             AddBinding(m_GlobalUndoTrackZoneBinding = new ValueBinding<bool>(Group, "globalUndoTrackZone", true));
-            AddBinding(m_GlobalUndoTrackTerrainBinding = new ValueBinding<bool>(Group, "globalUndoTrackTerrain", true));
+            AddBinding(m_GlobalUndoTrackTerrainBinding = new ValueBinding<bool>(Group, "globalUndoTrackTerrain", false));
             AddBinding(m_GlobalUndoYieldingBinding = new ValueBinding<bool>(Group, "globalUndoYielding", false));
             AddBinding(m_GlobalUndoYieldingToolBinding = new ValueBinding<string>(Group, "globalUndoYieldingTool", string.Empty));
             AddBinding(m_GlobalUndoActiveKindBinding = new ValueBinding<string>(Group, "globalUndoActiveKind", "none"));
@@ -1366,10 +1366,6 @@ namespace MarqueeDelete
                     break;
                 case "undoTrackZone":
                     s.UndoTrackZone = value;
-                    affectsSelection = false;
-                    break;
-                case "undoTrackTerrain":
-                    s.UndoTrackTerrain = value;
                     affectsSelection = false;
                     break;
                 default:

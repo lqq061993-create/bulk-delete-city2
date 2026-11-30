@@ -22,6 +22,7 @@ import {
 } from "./bindings";
 import { UndoProgressBanner } from "./marquee-footer";
 import {
+    formatUndoFinishedSummary,
     GEMINI_UNDO_ICON,
     GLOW_ICON,
     renderRichTooltip,
@@ -283,19 +284,18 @@ export function GlobalUndoOverlay(): JSX.Element | null {
             enabled: globalUndo.enabled && globalUndo.trackZone,
             raw: globalUndo.trackZone,
         },
-        {
-            key: "undoTrackTerrain",
-            label: t("MarqueeDelete.GlobalUndoTrackTerrain", "Terrain"),
-            enabled: globalUndo.enabled && globalUndo.trackTerrain,
-            raw: globalUndo.trackTerrain,
-        },
     ];
 
-    const finishedSummary = undo.finishedNotice
-        ? t("MarqueeDelete.UndoFinishedSummary", "Submitted {0} / {1}")
-              .replace("{0}", String(undo.finishedRestoredCount))
-              .replace("{1}", String(undo.finishedTotalCount))
-        : "";
+    const finishedSummary = formatUndoFinishedSummary(undo, t);
+
+    const enableRemainingCategories = () => {
+        if (undo.counts.buildings > 0) setOption("undoBuildings", true);
+        if (undo.counts.networks > 0) setOption("undoNetworks", true);
+        if (undo.counts.areas > 0) setOption("undoAreas", true);
+        if (undo.counts.trees > 0) setOption("undoTrees", true);
+        if (undo.counts.props > 0) setOption("undoProps", true);
+        if (undo.counts.decals > 0) setOption("undoDecals", true);
+    };
 
     return (
         <React.Fragment>
@@ -340,6 +340,18 @@ export function GlobalUndoOverlay(): JSX.Element | null {
                                         "MarqueeDelete.UndoDisabledCompatDesc",
                                         "Undo is disabled on this game build: it has not been verified, or the rebuild components are missing."
                                     )}
+                                </div>
+                            )}
+
+                            {!undo.busy && undo.zeroMatch && undo.compatCanUndo && (
+                                <div className={styles.warnBanner}>
+                                    <div>{t("MarqueeDelete.UndoZeroMatchHint",
+                                        "The top undo step has no matching categories ({0} steps queued).")
+                                        .replace("{0}", String(undo.historyDepth))}</div>
+                                    <Button variant="flat" focusKey={focusDisabledKey}
+                                        className={styles.secondaryBtn} onSelect={enableRemainingCategories}>
+                                        {t("MarqueeDelete.UndoEnableRemainingCategories", "Enable remaining categories")}
+                                    </Button>
                                 </div>
                             )}
 
@@ -451,8 +463,8 @@ export function GlobalUndoOverlay(): JSX.Element | null {
                                             </span>
                                             <span className={styles.emptySubText}>
                                                 {isZh
-                                                    ? "建造、拆除、升级、分区或地形操作会自动记录"
-                                                    : "Build, bulldoze, upgrade, zone, or terrain actions appear here"}
+                                                    ? "建造、拆除、升级或分区操作会自动记录"
+                                                    : "Build, bulldoze, upgrade, or zone actions appear here"}
                                             </span>
                                         </div>
                                     ) : (

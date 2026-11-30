@@ -2,7 +2,7 @@
 
 ![Bulk Delete Cover](MarqueeDelete/Properties/Thumbnail.png)
 
-> **当前发布版本**：Mod **v2.7.3**（GitHub Release **1.1**）｜ **目标游戏构建**：Cities: Skylines II `1.6.4f1`（MVID `46198354D4F94D23BF327E3C085D8B92`）
+> **当前发布版本**：Mod **v2.7.4**（GitHub Release **1.1**）｜ **目标游戏构建**：Cities: Skylines II `1.6.4f1`（MVID `46198354D4F94D23BF327E3C085D8B92`）
 
 ---
 
@@ -36,7 +36,7 @@
    - **防误删保护**：默认开启删除确认；选区包含市政服务、独特或重点建筑时弹出名录二次确认（支持一键排除重要建筑）；自动保护地图边缘外部连接、行政区与地图边界区块。
 
 3. **独立全局撤回（`Ctrl+Z`）与选择性分步恢复**
-   - **全局操作历史栈**：独立捕获并撤回上一步的**批量删除、新建建造、原版推土机单删、道路/建筑升级替换、分区涂刷与地形改造**（可在设置中按类别开关并调节保留步数）。
+   - **全局操作历史栈**：独立捕获并撤回上一步的**批量删除、新建建造、原版推土机单删、道路/建筑升级替换、分区涂刷**（可在设置中按类别开关并调节保留步数）。地形撤回暂停，待验证笔刷像素差量后再启用。
    - **道路血缘对账与原地撤回**：针对 CS2 建路时对相邻旧路的三种改写路径，尽量原地复原而不先删后建：
      - **端点直连延长合并（`Combine`）**：原地缩短回旧曲线并将远端节点移回原位；若后续又在该节点接出新路，自动跳过缩短保护后建路段。
      - **节点 / 相邻边替换（`Replace`）**：保持替身实体存活并原地还原旧几何与属性，同时重映射相邻边端点。
@@ -58,7 +58,7 @@
 
 ```
 MarqueeDelete/
-├── Mod.cs                          # 模组入口（v2.7.3），初始化兼容层、设置与本地化
+├── Mod.cs                          # 模组入口（v2.7.4），初始化兼容层、设置与本地化
 ├── Compatibility.cs                # 四组兼容边界校验（SearchAndPick / DeletionSubmit / UndoRebuild / UIAccess）
 ├── Settings.cs                     # Mod 设置项、快捷键绑定（含全局撤回 Ctrl+Z）与颜色持久化
 ├── Localization.cs                 # 多语言本地化字典注册
@@ -87,10 +87,10 @@ MarqueeDelete/
 ├── important-confirm-modal.tsx     # 重要/市政建筑二次确认弹窗
 │
 └── 【测试与校验工具链 (tests/)】
-    ├── verify_cecil.ps1            # 基于 Mono.Cecil 的 Game.dll MVID 与全符号解析校验
-    ├── MarqueeDelete.Tests.cs      # 纯逻辑单元测试（3,292 项）
-    ├── DeletionRegression.cs       # 拆除与过滤回归测试（267 项）
-    └── harness/Program.cs          # 模拟 CS2 ECS 环境的 UndoHarness（40 个完整场景 / 334 项断言）
+    ├── verify_cecil.ps1            # 基于 Mono.Cecil 的 Game.dll MVID 与全符号解析校验（1,324 成员 / 390 类型 / 0 未解析）
+    ├── MarqueeDelete.Tests.cs      # 纯逻辑单元测试（3,327 项）
+    ├── DeletionRegression.cs       # 拆除与过滤回归测试（285 项）
+    └── harness/Program.cs          # 模拟 CS2 ECS 环境的 UndoHarness（47 个完整场景 / 386 项断言）
 ```
 
 ### 核心数据流与生命周期
@@ -107,7 +107,7 @@ flowchart LR
 1. **兼容层先行门闩（`Compatibility.cs`）**：启动时校验 `Game.dll` 的 MVID 与四组关键程序边界，若检测到未知游戏版本则自动降级为只读预览或安全兼容模式。
 2. **工具态与独立撤回解耦**：
    - 批量拆除与选区微调由 `MarqueeDeleteToolSystem` 驱动，支持分帧提交避免单帧卡顿；
-   - 全局撤回（`GlobalUndoPreApplySystem` / `GlobalUndoPostApplySystem`）独立挂载在原版工具应用前后，无需打开批量删除面板即可通过 `Ctrl+Z` 或顶部/HUD 按钮撤回原版建造、推土机、道路升级、分区与地形操作。
+   - 全局撤回（`GlobalUndoPreApplySystem` / `GlobalUndoPostApplySystem`）独立挂载在原版工具应用前后，无需打开批量删除面板即可通过 `Ctrl+Z` 或顶部/HUD 按钮撤回原版建造、推土机、道路升级、分区操作。
 3. **全链路离线双轨验证**：所有涉及几何判定、血缘对账、级联拆除与重建的逻辑均可在不启动游戏的情况下通过 `.\tests\verify_cecil.ps1`、`.\tests\run_tests.ps1` 与 `.\tests\verify_version_sync.ps1` 自动验证。
 
 ---

@@ -647,7 +647,7 @@ class DeletionRegression
         Check(gateAt >= 0 && cachedAt > gateAt && allocateAt > gateAt,
             "Verdicts are taken only for a snapshot that was resumed");
         Check(CountOccurrences(undoSourceForVerdicts, "JudgeProbe(em, probes[") == 2,
-            "Junction identity is judged only by the resume pass, and always against the shared snapshot");
+            "Resume preflight judges both ends against the shared snapshot");
 
         // The resume pass reads the city's junctions once and looks each dead position up once: a
         // per-endpoint query would be O(dead endpoints x city), and adjacent segments share the same
@@ -680,7 +680,7 @@ class DeletionRegression
 
         string missBody = MethodBody(undoSourceForVerdicts, "private bool NetLinksIntact(EntityManager em, in UndoNetRecord rec, int netIndex, UndoSnapshot snap)", 3000);
         Check(missBody.Contains("if (snap.Verdicts == null)") && missBody.Contains("PositionAllowsRebuild(em, rec.StartNode, rec.StartPos,"),
-            "A batch without verdicts checks junction positions only");
+            "The initial position gate works without a cached verdict");
         Check(missBody.Contains("m_NetPositionRejected++;"), "A position refusal is counted separately");
         Check(missBody.Contains("m_NetVerdictMisses++"), "A verdict miss is counted, not guessed");
         Check(!missBody.Contains("JudgeProbe("),
@@ -699,8 +699,13 @@ class DeletionRegression
               undoSourceForVerdicts.Contains("public Entity SubmittedEnd;"),
             "The emitted record keeps the submitted endpoints, not the recorded junctions");
         Check(undoSourceForVerdicts.Contains("Entity known = startUnknown ? emitted.SubmittedEnd : emitted.SubmittedStart;") &&
-              undoSourceForVerdicts.Contains("return (shape.Start == known || shape.End == known) ? 2 : 0;"),
-            "A dead-end rebuild is recognised from the one endpoint that was submitted");
+              undoSourceForVerdicts.Contains("TryReadJunctionPosition(em, farEnd, out float3 position)") &&
+              undoSourceForVerdicts.Contains("Distance3(position, recordedFarEnd) <= RecordedNodeDriftTolerance"),
+            "A dead-end rebuild requires the submitted endpoint and a compatible position for the other end");
+        int liveCheck = emitRecordBody.IndexOf("LiveNetLinksIntact(em, rec, startEntity, endEntity, snapshot)", StringComparison.Ordinal);
+        int creation = emitRecordBody.IndexOf("Entity carrier = CreateUndoCarrier(ecb);", StringComparison.Ordinal);
+        Check(liveCheck >= 0 && creation > liveCheck,
+            "Every standalone segment checks the resolved live endpoints before creating the command");
         Check(undoSourceForVerdicts.Contains("return (forward || reverse) ? 1 : 0;"),
             "An exact match of both submitted junctions is the strictest tier");
         Check(undoSourceForVerdicts.Contains("One end alone is not enough") &&
@@ -708,7 +713,7 @@ class DeletionRegression
             "The geometry case documents that it compares both ends and still not the curve");
 
         // The cache holds the verdict taken at resume; it does not hold where the junction stands now.
-        int positionCheck = missBody.IndexOf("PositionAllowsRebuild(em, rec.StartNode, rec.StartPos, NetConnectivityPolicy.EndpointTolerance", StringComparison.Ordinal);
+        int positionCheck = missBody.IndexOf("PositionAllowsRebuild(em, rec.StartNode, rec.StartPos, RecordedNodeDriftTolerance", StringComparison.Ordinal);
         int cacheRead = missBody.IndexOf("snap.Verdicts.TryGet(netIndex", StringComparison.Ordinal);
         Check(positionCheck >= 0 && cacheRead > positionCheck,
             "A resumed batch re-checks both junction positions before it reads the cached verdicts");
@@ -1096,8 +1101,14 @@ class DeletionRegression
               markBldBody.Contains("!IsOwnedInternalNet(subNet)") &&
               refreshStreetsBody.Contains("UndoRefreshLogic.IsLocalConnectMatch("),
             "FlushUndoConnectionRefresh marks adjacent external streets and LocalConnect SubNet nodes Updated without mutating ConnectedNode or internal SubNet edges");
+        string accessRefreshBody = MethodBody(toolSource, "private bool RefreshRestoredBuildingAccess(", 2600);
+        Check(tickUndoBody.Contains("RefreshRestoredBuildingAccess(barrier)") &&
+              flushBody.Contains("m_UndoAccessRefreshBuildings[entity]") &&
+              accessRefreshBody.Contains("MarkBuildingSpawnLocationsUpdated(ecb, marked, building)") &&
+              !accessRefreshBody.Contains("ConnectedNode"),
+            "Restored buildings and vehicle spawns receive a separate update after street refresh");
         string preloadBody = MethodBody(toolSource, "protected override void OnGamePreload(", 1200);
-        Check(preloadBody.Contains("m_UndoRefreshDelayFrames = 0;") && preloadBody.Contains("m_UndoRefreshBuildingPositions.Clear()"),
+        Check(preloadBody.Contains("m_UndoRefreshDelayFrames = 0;") && preloadBody.Contains("m_UndoRefreshBuildingTargets.Clear()"),
             "OnGamePreload clears pending post-restore connection refresh state across save loads");
         string logPathBody = MethodBody(toolSource, "private static string[] GetLogCandidatePaths(", 1200);
         Check(logPathBody.Contains("MarqueeDelete.status.log") && MethodBody(toolSource, "internal static void AppendStatusLine(", 2000).Contains("MaxStatusLogBytes"),
@@ -1122,7 +1133,7 @@ class DeletionRegression
             "Step releases lazily acquired terrain/water readers in finally and handles atomic SubObjectUnit");
         string undoSysBody = MethodBody(undoSource, "public sealed class MarqueeDeleteUndoSystem", 2500);
         Check(undoSysBody.Contains("m_OrphanedCarrierQuery") &&
-              undoSysBody.Contains("m_PendingCarrierCleanupFrames") &&
+              undoSysBody.Contains("m_PendingCarrierCleanupFrames") && undoSysBody.Contains("ComponentType.ReadOnly<UndoRestoreCarrier>()") &&
               undoSysBody.Contains("CreationFlags.Permanent"),
             "MarqueeDeleteUndoSystem cleans up orphaned permanent CourseSplitSystem carriers");
         string fullTickUndoBody = MethodBody(toolSource, "public void TickUndo(", 3000);
