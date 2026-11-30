@@ -4319,7 +4319,7 @@ namespace MarqueeDelete
                     continue;
 
                 bool flattenTerrain = em.HasComponent<NetGeometryData>(subnet.m_Prefab) &&
-                    (em.GetComponentData<NetGeometryData>(subnet.m_Prefab).m_Flags & GeometryFlags.FlattenTerrain) != 0;
+                    (em.GetComponentData<NetGeometryData>(subnet.m_Prefab).m_Flags & Game.Net.GeometryFlags.FlattenTerrain) != 0;
                 AddPrefabNodePosition(nodePositions, fixedHeightNodes, subnet.m_NodeIndex.x,
                     subnet.m_Curve.a, flattenTerrain || subnet.m_ParentMesh.x >= 0);
                 AddPrefabNodePosition(nodePositions, fixedHeightNodes, subnet.m_NodeIndex.y,
