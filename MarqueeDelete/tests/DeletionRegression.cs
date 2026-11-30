@@ -1101,6 +1101,12 @@ class DeletionRegression
               markBldBody.Contains("!IsOwnedInternalNet(subNet)") &&
               refreshStreetsBody.Contains("UndoRefreshLogic.IsLocalConnectMatch("),
             "FlushUndoConnectionRefresh marks adjacent external streets and LocalConnect SubNet nodes Updated without mutating ConnectedNode or internal SubNet edges");
+        string accessRefreshBody = MethodBody(toolSource, "private bool RefreshRestoredBuildingAccess(", 2600);
+        Check(tickUndoBody.Contains("RefreshRestoredBuildingAccess(barrier)") &&
+              flushBody.Contains("m_UndoAccessRefreshBuildings.Add(entity)") &&
+              accessRefreshBody.Contains("MarkBuildingSpawnLocationsUpdated(ecb, marked, building)") &&
+              !accessRefreshBody.Contains("ConnectedNode"),
+            "Restored buildings and vehicle spawns receive a separate update after street refresh");
         string preloadBody = MethodBody(toolSource, "protected override void OnGamePreload(", 1200);
         Check(preloadBody.Contains("m_UndoRefreshDelayFrames = 0;") && preloadBody.Contains("m_UndoRefreshBuildingPositions.Clear()"),
             "OnGamePreload clears pending post-restore connection refresh state across save loads");

@@ -301,6 +301,7 @@ namespace MarqueeDelete
             public readonly List<UndoAreaRecord> Areas = new List<UndoAreaRecord>();
             public readonly List<UndoBuildingRecord> Buildings = new List<UndoBuildingRecord>();
             public readonly List<UndoObjectRecord> Objects = new List<UndoObjectRecord>();
+            public readonly List<float3> SubmittedBuildingPositions = new List<float3>();
 
             public UndoCategoryCounts Counts;
             public UndoCategoryCounts NotCaptured;
@@ -558,16 +559,7 @@ namespace MarqueeDelete
             m_PendingRefreshBuildingPositions.Clear();
             m_PendingRefreshNetPositions.Clear();
             if (snap == null) return;
-            if ((snap.ActiveMask & UndoAssetMask.Buildings) != 0 && snap.Buildings.Count > 0)
-            {
-                for (int i = 0; i < snap.Buildings.Count; i++)
-                {
-                    if (IsFinite(snap.Buildings[i].Position))
-                    {
-                        m_PendingRefreshBuildingPositions.Add(snap.Buildings[i].Position);
-                    }
-                }
-            }
+            m_PendingRefreshBuildingPositions.AddRange(snap.SubmittedBuildingPositions);
             if ((snap.ActiveMask & UndoAssetMask.Networks) != 0 && snap.Nets.Count > 0)
             {
                 for (int i = 0; i < snap.Nets.Count; i++)
@@ -1486,7 +1478,7 @@ namespace MarqueeDelete
                             }
                             break;
                         case UndoOperationKind.Area: valid = ValidPrefab<Game.Prefabs.AreaData>(em, op.Area.Prefab) && op.Area.Nodes != null && op.Area.Nodes.Length >= 3; if (valid) EmitAreaRecord(em, ecb, op.Area, op.HasOwner, owner); break;
-                        case UndoOperationKind.Building: valid = ValidObject(em, op.Building.Prefab, op.Building.Position, op.Building.Rotation) && !OccupiedBeforeRestore(op.Building.Prefab, op.Building.Position); if (valid) EmitBuildingRoot(em, ecb, op.Building); break;
+                        case UndoOperationKind.Building: valid = ValidObject(em, op.Building.Prefab, op.Building.Position, op.Building.Rotation) && !OccupiedBeforeRestore(op.Building.Prefab, op.Building.Position); if (valid) EmitBuildingRoot(em, ecb, snap, op.Building); break;
                         case UndoOperationKind.Upgrade: valid = ValidObject(em, op.Upgrade.Prefab, op.Upgrade.Position, op.Upgrade.Rotation); if (valid) EmitUpgrade(em, ecb, op.Upgrade, owner); break;
                         case UndoOperationKind.Object: valid = ValidObject(em, op.Object.Prefab, op.Object.Position, op.Object.Rotation); if (valid) EmitObjectRecord(em, ecb, op.Object); break;
                         case UndoOperationKind.BuildingUnit:
@@ -4591,7 +4583,7 @@ namespace MarqueeDelete
                 return false;
             }
 
-            EmitBuildingRoot(em, ecb, building);
+            EmitBuildingRoot(em, ecb, snap, building);
             int restored = 1;
             int skipped = 0;
 
@@ -4730,7 +4722,7 @@ namespace MarqueeDelete
             ecb.AddComponent<Deleted>(carrier);
         }
 
-        private void EmitBuildingRoot(EntityManager em, EntityCommandBuffer ecb, in UndoBuildingRecord rec)
+        private void EmitBuildingRoot(EntityManager em, EntityCommandBuffer ecb, UndoSnapshot snapshot, in UndoBuildingRecord rec)
         {
             if (rec.Prefab == Entity.Null || !em.Exists(rec.Prefab))
             {
@@ -4772,6 +4764,7 @@ namespace MarqueeDelete
             });
             ecb.AddComponent<Updated>(carrier);
             ecb.AddComponent<Deleted>(carrier);
+            snapshot.SubmittedBuildingPositions.Add(rec.Position);
 
         }
 

@@ -1936,6 +1936,22 @@ internal static class HarnessProgram
         Check(manager.TryConsumeConnectionRefresh(bldPositions, netPositions) && bldPositions.Count == 1 && bldPositions[0].Equals(bldPos),
             "scenario 26: consumed refresh list contains restored building position");
         Check(!manager.HasPendingConnectionRefresh, "scenario 26: refresh queue clears after consumption");
+
+        var blocked = new EntityManager();
+        Entity blockedPrefab = MakeObjectPrefab(blocked, 5700);
+        Entity blockedBuilding = blocked.Make(7300);
+        blocked.AddComponentData(blockedBuilding, new Game.Prefabs.PrefabRef { m_Prefab = blockedPrefab });
+        blocked.AddComponentData(blockedBuilding, new Game.Objects.Transform { m_Position = bldPos, m_Rotation = quaternion.identity });
+        blocked.AddComponentData(blockedBuilding, new Game.Buildings.Building());
+        var blockedRoots = new HashSet<Entity> { blockedBuilding };
+        var blockedPlan = new DeletionPlan(blockedRoots, blockedRoots, new HashSet<Entity>(), new HashSet<Entity>(), new HashSet<Entity>());
+        DeletionUndoManager blockedUndo = Capture(blocked, blockedPlan);
+        // Leave the original on the lot so the restore skips it as occupied.
+        Check(blockedUndo.StartUndo(UndoAssetMask.Buildings), "scenario 26: occupied-lot undo starts");
+        EntityCommandBuffer skipped = StepOnce(blocked, blockedUndo, out bool finishedSkipped);
+        Check(finishedSkipped && ReadEmittedComponents<Game.Tools.ObjectDefinition>(skipped).Count == 0 &&
+              !blockedUndo.HasPendingConnectionRefresh,
+            "scenario 26: an occupied lot does not queue a refresh for an unrelated live building");
     }
 
     // 27. Selections larger than MaxEntitiesPerSnapshot (8,000) must bound PrepareBatchedCapture work

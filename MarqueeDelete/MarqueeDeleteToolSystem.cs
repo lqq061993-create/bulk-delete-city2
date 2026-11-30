@@ -95,6 +95,8 @@ namespace MarqueeDelete
         private int m_UndoRefreshDelayFrames;
         private readonly List<float3> m_UndoRefreshBuildingPositions = new List<float3>();
         private readonly List<float3> m_UndoRefreshNetPositions = new List<float3>();
+        private const int UndoAccessRefreshDelayFrames = 4;
+        private readonly HashSet<Entity> m_UndoAccessRefreshBuildings = new HashSet<Entity>();
         private int m_UndoDiagDelayFrames;
         private int m_UndoDiagRestoredCount;
         private int m_UndoDiagNeighborCount;
@@ -714,6 +716,7 @@ namespace MarqueeDelete
             m_UndoRefreshDelayFrames = 0;
             m_UndoRefreshBuildingPositions.Clear();
             m_UndoRefreshNetPositions.Clear();
+            m_UndoAccessRefreshBuildings.Clear();
             m_UndoDiagDelayFrames = 0;
             m_UndoDiagBuildingPositions.Clear();
             m_GlobalUndo.ClearHistory(m_UndoManager);
@@ -731,6 +734,7 @@ namespace MarqueeDelete
             m_UndoRefreshDelayFrames = 0;
             m_UndoRefreshBuildingPositions.Clear();
             m_UndoRefreshNetPositions.Clear();
+            m_UndoAccessRefreshBuildings.Clear();
             m_UndoDiagDelayFrames = 0;
             m_UndoDiagBuildingPositions.Clear();
             m_GlobalUndo.ClearHistory(m_UndoManager);
@@ -2617,6 +2621,7 @@ namespace MarqueeDelete
                 m_UndoRefreshDelayFrames = 0;
                 m_UndoRefreshBuildingPositions.Clear();
                 m_UndoRefreshNetPositions.Clear();
+                m_UndoAccessRefreshBuildings.Clear();
                 m_UndoDiagDelayFrames = 0;
                 m_UndoDiagBuildingPositions.Clear();
                 if (m_GlobalUndo.HasActiveUndo || m_UndoManager.IsInProgress)
@@ -2628,22 +2633,17 @@ namespace MarqueeDelete
 
             m_GlobalUndo.TickCoalescer(m_ToolSystem, UnityEngine.Time.frameCount);
 
-            if (m_UndoRefreshDelayFrames > 0)
+            if (m_UndoDiagDelayFrames > 0 && --m_UndoDiagDelayFrames == 0)
             {
-                m_UndoRefreshDelayFrames--;
-                if (m_UndoRefreshDelayFrames == 0)
-                {
-                    FlushUndoConnectionRefresh(barrier);
-                }
+                if (RefreshRestoredBuildingAccess(barrier))
+                    m_UndoDiagDelayFrames = UndoAccessRefreshDelayFrames;
+                else
+                    LogUndoRefreshDiagnostics();
             }
 
-            if (m_UndoDiagDelayFrames > 0)
+            if (m_UndoRefreshDelayFrames > 0 && --m_UndoRefreshDelayFrames == 0)
             {
-                m_UndoDiagDelayFrames--;
-                if (m_UndoDiagDelayFrames == 0)
-                {
-                    LogUndoRefreshDiagnostics();
-                }
+                FlushUndoConnectionRefresh(barrier);
             }
 
             if (!m_GlobalUndo.IsReplaying)
@@ -2745,13 +2745,14 @@ namespace MarqueeDelete
 
         private static long RefreshCellKeyInt(int cx, int cz) => ((long)cx << 32) ^ (uint)cz;
 
+        private bool IsLiveRefreshEntity(Entity entity) =>
+            entity != Entity.Null && EntityManager.Exists(entity) &&
+            !EntityManager.HasComponent<Deleted>(entity) &&
+            !EntityManager.HasComponent<Temp>(entity);
+
         private void MarkEntityUpdated(EntityCommandBuffer ecb, HashSet<Entity> marked, Entity entity)
         {
-            if (entity != Entity.Null &&
-                EntityManager.Exists(entity) &&
-                !EntityManager.HasComponent<Deleted>(entity) &&
-                !EntityManager.HasComponent<Temp>(entity) &&
-                marked.Add(entity))
+            if (IsLiveRefreshEntity(entity) && marked.Add(entity))
             {
                 ecb.AddComponent<Updated>(entity);
             }
@@ -2835,14 +2836,7 @@ namespace MarqueeDelete
                 }
             }
 
-            if (EntityManager.HasBuffer<Game.Buildings.SpawnLocationElement>(root))
-            {
-                var spawns = EntityManager.GetBuffer<Game.Buildings.SpawnLocationElement>(root, true);
-                for (int i = 0; i < spawns.Length; i++)
-                {
-                    MarkEntityUpdated(ecb, marked, spawns[i].m_SpawnLocation);
-                }
-            }
+            MarkBuildingSpawnLocationsUpdated(ecb, marked, root);
 
             if (EntityManager.HasBuffer<Game.Net.SubNet>(root))
             {
@@ -3263,6 +3257,7 @@ namespace MarqueeDelete
                                 m_UndoDiagBuildingPositions.Add(pos);
                                 if (matchedRestored)
                                 {
+                                    m_UndoAccessRefreshBuildings.Add(entity);
                                     m_UndoDiagRestoredCount++;
                                     restoredBuildingEntries.Add(new RestoredBuildingEntry { Position = pos, Bounds = entry.Bounds });
                                 }
@@ -3349,7 +3344,7 @@ namespace MarqueeDelete
 
             if (m_UndoDiagBuildingPositions.Count > 0)
             {
-                m_UndoDiagDelayFrames = 4;
+                m_UndoDiagDelayFrames = UndoAccessRefreshDelayFrames;
             }
 
             m_UndoRefreshBuildingPositions.Clear();
@@ -3708,6 +3703,51 @@ namespace MarqueeDelete
             return links;
         }
 
+        private bool RefreshRestoredBuildingAccess(ToolOutputBarrier barrier)
+        {
+            if (m_UndoAccessRefreshBuildings.Count == 0) return false;
+            if (!CanRebuildNow || (Mod.Settings != null && !Mod.Settings.Enabled))
+            {
+                m_UndoAccessRefreshBuildings.Clear();
+                return false;
+            }
+
+            // The street and its lanes were refreshed in the previous pass. Requeue the
+            // building and spawn locations after that pass has had time to publish the lanes.
+            var marked = new HashSet<Entity>();
+            EntityCommandBuffer ecb = barrier.CreateCommandBuffer();
+            foreach (Entity building in m_UndoAccessRefreshBuildings)
+            {
+                if (!IsLiveRefreshEntity(building) || !EntityManager.HasComponent<Game.Buildings.Building>(building))
+                    continue;
+
+                MarkEntityUpdated(ecb, marked, building);
+                MarkBuildingSpawnLocationsUpdated(ecb, marked, building);
+                if (!EntityManager.HasBuffer<Game.Buildings.InstalledUpgrade>(building)) continue;
+
+                var upgrades = EntityManager.GetBuffer<Game.Buildings.InstalledUpgrade>(building, true);
+                for (int i = 0; i < upgrades.Length; i++)
+                {
+                    Entity upgrade = upgrades[i].m_Upgrade;
+                    if (IsLiveRefreshEntity(upgrade))
+                        MarkBuildingSpawnLocationsUpdated(ecb, marked, upgrade);
+                }
+            }
+            m_UndoAccessRefreshBuildings.Clear();
+            return marked.Count > 0;
+        }
+
+        private void MarkBuildingSpawnLocationsUpdated(EntityCommandBuffer ecb, HashSet<Entity> marked, Entity building)
+        {
+            if (!EntityManager.HasBuffer<Game.Buildings.SpawnLocationElement>(building)) return;
+
+            var spawns = EntityManager.GetBuffer<Game.Buildings.SpawnLocationElement>(building, true);
+            for (int i = 0; i < spawns.Length; i++)
+            {
+                MarkEntityUpdated(ecb, marked, spawns[i].m_SpawnLocation);
+            }
+        }
+
         private void LogUndoRefreshDiagnostics()
         {
             if (m_UndoDiagBuildingPositions.Count == 0) return;
@@ -3803,22 +3843,24 @@ namespace MarqueeDelete
                     if (!matched) continue;
 
                     matchedBuildings++;
-                    if (EntityManager.GetComponentData<Game.Buildings.Building>(entity).m_RoadEdge == Entity.Null)
-                    {
+                    Entity roadEdge = EntityManager.GetComponentData<Game.Buildings.Building>(entity).m_RoadEdge;
+                    if (!IsLiveRefreshEntity(roadEdge) || !EntityManager.HasComponent<Edge>(roadEdge))
                         noRoadEdge++;
-                    }
                     if (EntityManager.HasBuffer<Game.Buildings.SpawnLocationElement>(entity))
                     {
                         var spawns = EntityManager.GetBuffer<Game.Buildings.SpawnLocationElement>(entity, true);
                         for (int s = 0; s < spawns.Length; s++)
                         {
                             Entity sl = spawns[s].m_SpawnLocation;
-                            if (sl != Entity.Null && EntityManager.Exists(sl) &&
-                                EntityManager.HasComponent<Game.Objects.SpawnLocation>(sl) &&
-                                EntityManager.GetComponentData<Game.Objects.SpawnLocation>(sl).m_ConnectedLane1 == Entity.Null)
+                            if (!IsLiveRefreshEntity(sl) || !EntityManager.HasComponent<Game.Objects.SpawnLocation>(sl))
                             {
                                 unlinkedSpawns++;
+                                continue;
                             }
+
+                            Entity lane = EntityManager.GetComponentData<Game.Objects.SpawnLocation>(sl).m_ConnectedLane1;
+                            if (!IsLiveRefreshEntity(lane))
+                                unlinkedSpawns++;
                         }
                     }
                     connectedLinks += CountBuildingExternalLocalLinks(entity, seenLinkNodes);
