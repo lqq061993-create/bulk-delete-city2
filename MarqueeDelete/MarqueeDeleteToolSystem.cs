@@ -96,7 +96,7 @@ namespace MarqueeDelete
         private readonly List<UndoBuildingRefreshTarget> m_UndoRefreshBuildingTargets = new List<UndoBuildingRefreshTarget>();
         private readonly List<float3> m_UndoRefreshNetPositions = new List<float3>();
         private const int UndoAccessRefreshDelayFrames = 4;
-        private readonly HashSet<Entity> m_UndoAccessRefreshBuildings = new HashSet<Entity>();
+        private readonly Dictionary<Entity, bool> m_UndoAccessRefreshBuildings = new Dictionary<Entity, bool>();
         private int m_UndoDiagDelayFrames;
         private int m_UndoAccessPassesRemaining;
         private int m_UndoBuildingObservationPassesRemaining;
@@ -2956,7 +2956,7 @@ namespace MarqueeDelete
                 EntityManager.HasComponent<Temp>(entity) ||
                 !EntityManager.HasComponent<Edge>(entity) ||
                 !EntityManager.HasComponent<Curve>(entity) ||
-                !EntityManager.HasBuffer<Game.Net.ConnectedNode>(entity) ||
+                (!EntityManager.HasBuffer<Game.Net.ConnectedNode>(entity) && !EntityManager.HasComponent<Road>(entity)) ||
                 IsOwnedInternalNet(entity))
             {
                 return;
@@ -3218,11 +3218,18 @@ namespace MarqueeDelete
                         }
                     }
 
-                    var confirmedBuildings = new HashSet<Entity>();
+                    var confirmedBuildings = new Dictionary<Entity, UndoBuildingRefreshTarget>();
                     foreach (var match in matchedBuildings)
                     {
                         if (match.Value == Entity.Null) continue;
-                        confirmedBuildings.Add(match.Value);
+                        confirmedBuildings[match.Value] = match.Key;
+                        Entity originalRoad = match.Key.OriginalRoadEdge;
+                        if (IsLiveRefreshEntity(originalRoad) && EntityManager.HasComponent<Road>(originalRoad) &&
+                            EntityManager.HasComponent<Edge>(originalRoad) && !IsOwnedInternalNet(originalRoad) &&
+                            directStreetEdgeSet.Add(originalRoad))
+                        {
+                            directStreetEdges.Add(originalRoad);
+                        }
                         m_UndoDiagOperations.Add(match.Key.OperationId ?? "native");
                     }
                     var testedRoadIndices = new HashSet<int>();
@@ -3248,12 +3255,12 @@ namespace MarqueeDelete
                         }
 
                         float3 pos = EntityManager.GetComponentData<Game.Objects.Transform>(entity).m_Position;
-                        bool matchedRestored = confirmedBuildings.Contains(entity);
+                        bool matchedRestored = confirmedBuildings.TryGetValue(entity, out UndoBuildingRefreshTarget target);
 
                         bool matchedRoadNeighbor = false;
                         if (!matchedRestored && restoredRoadCurves.Count > 0)
                         {
-                            bool hasNoRoadEdge = isBuilding && EntityManager.GetComponentData<Game.Buildings.Building>(entity).m_RoadEdge == Entity.Null;
+                            bool hasNoRoadEdge = isBuilding && !HasLiveBuildingRoad(entity);
                             int rcx = (int)math.floor(pos.x / roadCurveCellSize);
                             int rcz = (int)math.floor(pos.z / roadCurveCellSize);
                             int bMinX = (int)math.floor(entry.Bounds.min.x / roadCurveCellSize);
@@ -3315,13 +3322,21 @@ namespace MarqueeDelete
                                 m_UndoDiagBuildings.Add(entity);
                                 if (matchedRestored)
                                 {
-                                    m_UndoAccessRefreshBuildings.Add(entity);
+                                    m_UndoAccessRefreshBuildings[entity] = target.OriginalRoadEdge != Entity.Null;
                                     m_UndoAccessPassesRemaining = MaxUndoAccessRefreshPasses;
                                     m_UndoDiagRestoredCount++;
-                                    restoredBuildingEntries.Add(new RestoredBuildingEntry { Position = pos, Bounds = entry.Bounds });
+                                    restoredBuildingEntries.Add(new RestoredBuildingEntry
+                                    {
+                                        Position = pos,
+                                        Bounds = entry.Bounds,
+                                        HasNoRoadEdge = !HasLiveBuildingRoad(entity),
+                                    });
                                 }
                                 else
                                 {
+                                    if (!m_UndoAccessRefreshBuildings.ContainsKey(entity))
+                                        m_UndoAccessRefreshBuildings.Add(entity, true);
+                                    m_UndoAccessPassesRemaining = MaxUndoAccessRefreshPasses;
                                     m_UndoDiagNeighborCount++;
                                 }
                             }
@@ -3428,6 +3443,7 @@ namespace MarqueeDelete
         {
             public float3 Position;
             public Bounds3 Bounds;
+            public bool HasNoRoadEdge;
         }
 
         private struct LocalConnectCandidate
@@ -3536,7 +3552,7 @@ namespace MarqueeDelete
                     !EntityManager.HasComponent<Edge>(e) ||
                     !EntityManager.HasComponent<Curve>(e) ||
                     !EntityManager.HasComponent<PrefabRef>(e) ||
-                    !EntityManager.HasBuffer<Game.Net.ConnectedNode>(e) ||
+                    (!EntityManager.HasBuffer<Game.Net.ConnectedNode>(e) && !EntityManager.HasComponent<Road>(e)) ||
                     IsOwnedInternalNet(e))
                 {
                     continue;
@@ -3692,7 +3708,8 @@ namespace MarqueeDelete
                         float3 closestOnRoad = MathUtils.Position(bezier, tCenter);
                         float2 clampedBounds = math.clamp(closestOnRoad.xz, rb.Bounds.min.xz, rb.Bounds.max.xz);
                         float boundsDist = MathUtils.Distance(bezier.xz, clampedBounds, out _);
-                        if (UndoRefreshLogic.IsBuildingAdjacentToRoad(centerDist, boundsDist, hasNoRoadEdge: false))
+                        if (UndoRefreshLogic.IsRestoredBuildingRoadCandidate(
+                                centerDist, boundsDist, rb.HasNoRoadEdge, closestOnRoad.y - rb.Position.y))
                         {
                             matchedStreet = true;
                             break;
@@ -3790,12 +3807,13 @@ namespace MarqueeDelete
             m_UndoAccessPassesRemaining--;
             var marked = new HashSet<Entity>();
             EntityCommandBuffer ecb = barrier.CreateCommandBuffer();
-            foreach (Entity building in m_UndoAccessRefreshBuildings)
+            foreach (var entry in m_UndoAccessRefreshBuildings)
             {
+                Entity building = entry.Key;
                 if (!IsLiveRefreshEntity(building) || !EntityManager.HasComponent<Game.Buildings.Building>(building))
                     continue;
 
-                bool unlinked = HasUnlinkedSpawnLocation(building);
+                bool unlinked = (entry.Value && !HasLiveBuildingRoad(building)) || HasUnlinkedSpawnLocation(building);
                 if (unlinked || m_UndoAccessPassesRemaining == MaxUndoAccessRefreshPasses - 1)
                 {
                     MarkEntityUpdated(ecb, marked, building);
@@ -3820,6 +3838,12 @@ namespace MarqueeDelete
             return marked.Count > 0;
         }
 
+        private bool HasLiveBuildingRoad(Entity building)
+        {
+            Entity road = EntityManager.GetComponentData<Game.Buildings.Building>(building).m_RoadEdge;
+            return IsLiveRefreshEntity(road) && EntityManager.HasComponent<Edge>(road);
+        }
+
         private bool HasUnlinkedSpawnLocation(Entity building)
         {
             if (!EntityManager.HasBuffer<Game.Buildings.SpawnLocationElement>(building)) return false;
@@ -3827,7 +3851,7 @@ namespace MarqueeDelete
             for (int i = 0; i < spawns.Length; i++)
             {
                 Entity spawn = spawns[i].m_SpawnLocation;
-                if (IsLiveRefreshEntity(spawn) && EntityManager.HasComponent<Game.Objects.SpawnLocation>(spawn) &&
+                if (!IsLiveRefreshEntity(spawn) || !EntityManager.HasComponent<Game.Objects.SpawnLocation>(spawn) ||
                     !IsLiveRefreshEntity(EntityManager.GetComponentData<Game.Objects.SpawnLocation>(spawn).m_ConnectedLane1))
                     return true;
             }
@@ -3880,9 +3904,7 @@ namespace MarqueeDelete
                         continue;
 
                     matchedBuildings++;
-                    Entity roadEdge = EntityManager.GetComponentData<Game.Buildings.Building>(entity).m_RoadEdge;
-                    if (!IsLiveRefreshEntity(roadEdge) || !EntityManager.HasComponent<Edge>(roadEdge))
-                        noRoadEdge++;
+                    if (!HasLiveBuildingRoad(entity)) noRoadEdge++;
                     if (EntityManager.HasBuffer<Game.Buildings.SpawnLocationElement>(entity))
                     {
                         var spawns = EntityManager.GetBuffer<Game.Buildings.SpawnLocationElement>(entity, true);

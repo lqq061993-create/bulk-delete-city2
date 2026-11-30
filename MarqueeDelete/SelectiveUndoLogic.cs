@@ -591,6 +591,7 @@ namespace MarqueeDelete
         public const float RoadNeighborCenterRadius = 48f;
         public const float DisconnectedLotMargin = 32f;
         public const float ZoneableLocalConnectMargin = 8f;
+        public const float BuildingRoadHeightTolerance = 4f;
 
         public static bool BoundsOverlapXZ(
             float minAx, float maxAx, float minAz, float maxAz,
@@ -607,6 +608,13 @@ namespace MarqueeDelete
             if (centerDistXZ <= RoadNeighborCenterRadius) return true;
             if (hasNoRoadEdge && boundsDistXZ <= DisconnectedLotMargin) return true;
             return false;
+        }
+
+        public static bool IsRestoredBuildingRoadCandidate(float centerDistXZ, float boundsDistXZ,
+            bool hasNoRoadEdge, float heightDifference)
+        {
+            return Math.Abs(heightDifference) <= BuildingRoadHeightTolerance &&
+                   IsBuildingAdjacentToRoad(centerDistXZ, boundsDistXZ, hasNoRoadEdge);
         }
 
         public static float ComputeLocalConnectRadius(float nodeDefaultWidth, float searchDistance)

@@ -110,13 +110,15 @@ namespace MarqueeDelete
         public readonly float3 Position;
         public readonly quaternion Rotation;
         public readonly string OperationId;
+        public readonly Entity OriginalRoadEdge;
 
-        public UndoBuildingRefreshTarget(Entity prefab, float3 position, quaternion rotation, string operationId)
+        public UndoBuildingRefreshTarget(Entity prefab, float3 position, quaternion rotation, string operationId, Entity originalRoadEdge)
         {
             Prefab = prefab;
             Position = position;
             Rotation = rotation;
             OperationId = operationId;
+            OriginalRoadEdge = originalRoadEdge;
         }
     }
 
@@ -256,6 +258,7 @@ namespace MarqueeDelete
             public Entity AttachedParent;
             public UndoAttachedRef AttachedInfo;
             public bool HasOwnerSubBuffer;
+            public Entity OriginalRoadEdge;
             public int Seed;
             public int PrefabSubNetCount;
             public List<UndoUpgradeRecord> Upgrades;
@@ -3159,6 +3162,9 @@ namespace MarqueeDelete
                 AttachedParent = attachedParent,
                 AttachedInfo = CaptureAttachedRef(em, attachedParent),
                 HasOwnerSubBuffer = hasOwnerSubBuffer,
+                OriginalRoadEdge = em.HasComponent<Building>(entity)
+                    ? em.GetComponentData<Building>(entity).m_RoadEdge
+                    : Entity.Null,
                 Seed = ReadSeed(em, entity, prefab),
                 PrefabSubNetCount = prefabSubNetCount,
                 Upgrades = upgrades,
@@ -4301,31 +4307,23 @@ namespace MarqueeDelete
                 }
             }
 
-            // Pass 1: average local endpoint positions per shared m_NodeIndex (matching ObjectToolBaseSystem.UpdateSubNets).
-            var nodePositions = new List<float4>(prefabSubNets.Length * 2);
+            // Normalize the shared endpoints before projecting them onto terrain. Leaving the
+            // node at its prefab height after adjusting the curve can put an entrance below grade.
+            var nodePositions = new Dictionary<int, float4>();
+            var fixedHeightNodes = new HashSet<int>();
             for (int i = 0; i < prefabSubNets.Length; i++)
             {
-                Game.Prefabs.SubNet rawSn = prefabSubNets[i];
-                if (rawSn.m_NodeIndex.x >= 0)
-                {
-                    while (nodePositions.Count <= rawSn.m_NodeIndex.x)
-                    {
-                        nodePositions.Add(float4.zero);
-                    }
-                    nodePositions[rawSn.m_NodeIndex.x] += new float4(rawSn.m_Curve.a, 1f);
-                }
-                if (rawSn.m_NodeIndex.y >= 0)
-                {
-                    while (nodePositions.Count <= rawSn.m_NodeIndex.y)
-                    {
-                        nodePositions.Add(float4.zero);
-                    }
-                    nodePositions[rawSn.m_NodeIndex.y] += new float4(rawSn.m_Curve.d, 1f);
-                }
-            }
-            for (int k = 0; k < nodePositions.Count; k++)
-            {
-                nodePositions[k] /= math.max(1f, nodePositions[k].w);
+                Game.Prefabs.SubNet subnet = prefabSubNets[i];
+                if (!ValidPrefab<Game.Prefabs.NetData>(em, subnet.m_Prefab) ||
+                    !IsBezierFinite(subnet.m_Curve))
+                    continue;
+
+                bool flattenTerrain = em.HasComponent<NetGeometryData>(subnet.m_Prefab) &&
+                    (em.GetComponentData<NetGeometryData>(subnet.m_Prefab).m_Flags & GeometryFlags.FlattenTerrain) != 0;
+                AddPrefabNodePosition(nodePositions, fixedHeightNodes, subnet.m_NodeIndex.x,
+                    subnet.m_Curve.a, flattenTerrain || subnet.m_ParentMesh.x >= 0);
+                AddPrefabNodePosition(nodePositions, fixedHeightNodes, subnet.m_NodeIndex.y,
+                    subnet.m_Curve.d, flattenTerrain || subnet.m_ParentMesh.y >= 0);
             }
 
             // Pass 2: replicate NetUtils.GetSubNet + CreateSubNet per prefab SubNet entry.
@@ -4363,11 +4361,24 @@ namespace MarqueeDelete
                     continue;
                 }
 
+                if (nodePositions.TryGetValue(sn.m_NodeIndex.x, out float4 sharedStart))
+                {
+                    float3 delta = sharedStart.xyz / sharedStart.w - localCurve.a;
+                    localCurve.a += delta;
+                    localCurve.b += delta;
+                }
+                if (nodePositions.TryGetValue(sn.m_NodeIndex.y, out float4 sharedEnd))
+                {
+                    float3 delta = sharedEnd.xyz / sharedEnd.w - localCurve.d;
+                    localCurve.d += delta;
+                    localCurve.c += delta;
+                }
+
                 bool onWater = hasNetGeo && (netGeo.m_Flags & Game.Net.GeometryFlags.OnWater) != 0;
                 bool flattenTerrain = hasNetGeo && (netGeo.m_Flags & Game.Net.GeometryFlags.FlattenTerrain) != 0;
-                bool bothFixed = sn.m_ParentMesh.x >= 0 && sn.m_ParentMesh.y >= 0;
-
-                Bezier4x3 worldCurve;
+                bool startFixed = sn.m_ParentMesh.x >= 0 || fixedHeightNodes.Contains(sn.m_NodeIndex.x);
+                bool endFixed = sn.m_ParentMesh.y >= 0 || fixedHeightNodes.Contains(sn.m_NodeIndex.y);
+                Bezier4x3 worldCurve = ObjectUtils.LocalToWorld(ownerTransform.m_Position, ownerTransform.m_Rotation, localCurve);
                 if (onWater)
                 {
                     if (!env.WaterAttempted)
@@ -4382,68 +4393,48 @@ namespace MarqueeDelete
                         }
                     }
 
-                    localCurve.y = default(Bezier4x1);
-                    worldCurve = ObjectUtils.LocalToWorld(ownerTransform.m_Position, ownerTransform.m_Rotation, localCurve);
                     if (env.HasTerrain && env.HasWater)
                     {
+                        localCurve.y = default(Bezier4x1);
+                        worldCurve = ObjectUtils.LocalToWorld(ownerTransform.m_Position, ownerTransform.m_Rotation, localCurve);
                         worldCurve = NetUtils.AdjustPosition(
                             new Game.Net.Curve { m_Bezier = worldCurve },
                             false, false, false,
                             ref env.TerrainData, ref env.WaterData).m_Bezier;
+                        float startY = WaterUtils.SampleHeight(ref env.WaterData, ref env.TerrainData, worldCurve.a);
+                        float endY = WaterUtils.SampleHeight(ref env.WaterData, ref env.TerrainData, worldCurve.d);
+                        worldCurve.b.y += startY - worldCurve.a.y;
+                        worldCurve.c.y += endY - worldCurve.d.y;
+                        worldCurve.a.y = startY;
+                        worldCurve.d.y = endY;
                     }
                 }
-                else if (!bothFixed)
+                else if (!flattenTerrain && env.HasTerrain && (!startFixed || !endFixed))
                 {
-                    worldCurve = ObjectUtils.LocalToWorld(ownerTransform.m_Position, ownerTransform.m_Rotation, localCurve);
-                    if (!flattenTerrain && env.HasTerrain)
-                    {
-                        bool startFixed = sn.m_ParentMesh.x >= 0;
-                        bool endFixed = sn.m_ParentMesh.y >= 0;
-                        worldCurve = NetUtils.AdjustPosition(
-                            new Game.Net.Curve { m_Bezier = worldCurve },
-                            startFixed, startFixed || endFixed, endFixed,
-                            ref env.TerrainData).m_Bezier;
-                        worldCurve.a.y += localCurve.a.y;
-                        worldCurve.b.y += localCurve.b.y;
-                        worldCurve.c.y += localCurve.c.y;
-                        worldCurve.d.y += localCurve.d.y;
-                    }
+                    worldCurve = NetUtils.AdjustPosition(
+                        new Game.Net.Curve { m_Bezier = worldCurve },
+                        startFixed, startFixed || endFixed, endFixed,
+                        ref env.TerrainData).m_Bezier;
+
+                    // AdjustPosition keeps fixed world endpoints and interpolates the inner
+                    // controls when one end is fixed. That interpolation already includes
+                    // the fixed endpoint's local height offset.
+                    float fixedStartOffset = startFixed ? localCurve.a.y : 0f;
+                    float fixedEndOffset = endFixed ? localCurve.d.y : 0f;
+                    if (!startFixed) worldCurve.a.y += localCurve.a.y;
+                    if (!endFixed) worldCurve.d.y += localCurve.d.y;
+                    worldCurve.b.y += localCurve.b.y - math.lerp(fixedStartOffset, fixedEndOffset, 1f / 3f);
+                    worldCurve.c.y += localCurve.c.y - math.lerp(fixedStartOffset, fixedEndOffset, 2f / 3f);
                 }
-                else
+
+                if (!IsBezierFinite(worldCurve))
                 {
-                    worldCurve = ObjectUtils.LocalToWorld(ownerTransform.m_Position, ownerTransform.m_Rotation, localCurve);
+                    skippedCount++;
+                    continue;
                 }
 
                 float3 startPos = worldCurve.a;
-                if (sn.m_NodeIndex.x >= 0 && sn.m_NodeIndex.x < nodePositions.Count)
-                {
-                    float3 avgWorld = ObjectUtils.LocalToWorld(ownerTransform, nodePositions[sn.m_NodeIndex.x].xyz);
-                    if (onWater && env.HasTerrain && env.HasWater)
-                    {
-                        startPos.xz = avgWorld.xz;
-                        startPos.y = WaterUtils.SampleHeight(ref env.WaterData, ref env.TerrainData, startPos);
-                    }
-                    else
-                    {
-                        startPos = avgWorld;
-                    }
-                }
-
                 float3 endPos = worldCurve.d;
-                if (sn.m_NodeIndex.y >= 0 && sn.m_NodeIndex.y < nodePositions.Count)
-                {
-                    float3 avgWorld = ObjectUtils.LocalToWorld(ownerTransform, nodePositions[sn.m_NodeIndex.y].xyz);
-                    if (onWater && env.HasTerrain && env.HasWater)
-                    {
-                        endPos.xz = avgWorld.xz;
-                        endPos.y = WaterUtils.SampleHeight(ref env.WaterData, ref env.TerrainData, endPos);
-                    }
-                    else
-                    {
-                        endPos = avgWorld;
-                    }
-                }
-
                 CoursePosFlags startFlags = CoursePosFlags.IsFirst;
                 CoursePosFlags endFlags = CoursePosFlags.IsLast;
                 if (startPos.Equals(endPos))
@@ -4509,6 +4500,22 @@ namespace MarqueeDelete
             {
                 skippedCount += expectedCount - (emittedCount + skippedCount);
             }
+        }
+
+        private static void AddPrefabNodePosition(Dictionary<int, float4> positions, HashSet<int> fixedNodes,
+            int index, float3 position, bool fixedHeight)
+        {
+            if (index < 0) return;
+
+            // For a shared node with a building-mesh or flattening anchor, discard the
+            // terrain-following contributions and let the anchored side set the height.
+            if (fixedHeight && fixedNodes.Add(index))
+                positions.Remove(index);
+            if (!fixedHeight && fixedNodes.Contains(index))
+                return;
+
+            positions.TryGetValue(index, out float4 total);
+            positions[index] = total + new float4(position, 1f);
         }
 
         private bool EmitSubObjectUnit(
@@ -4797,7 +4804,7 @@ namespace MarqueeDelete
             });
             ecb.AddComponent<Updated>(carrier);
             ecb.AddComponent<Deleted>(carrier);
-            snapshot.SubmittedBuildings.Add(new UndoBuildingRefreshTarget(rec.Prefab, rec.Position, rec.Rotation, snapshot.OperationId));
+            snapshot.SubmittedBuildings.Add(new UndoBuildingRefreshTarget(rec.Prefab, rec.Position, rec.Rotation, snapshot.OperationId, rec.OriginalRoadEdge));
 
         }
 

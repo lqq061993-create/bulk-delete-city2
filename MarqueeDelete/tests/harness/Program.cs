@@ -89,8 +89,10 @@ internal static class HarnessProgram
 
         Run("scenario 46 (a road conflict is checked before deleting the new branch)", () => ScenarioGlobalUndoReplaceAdjacentInPlace(conflict: true));
 
+        Run("scenario 47 (shared road access nodes and fixed anchors keep coherent heights)", ScenarioSharedTerrainAdjustedEndpoints);
+
         Console.WriteLine(s_Failures == 0
-            ? "Undo harness: 46 scenarios, " + s_Checks + " checks passed"
+            ? "Undo harness: 47 scenarios, " + s_Checks + " checks passed"
             : "Undo harness: " + s_Failures + " of " + s_Checks + " checks failed");
         return s_Failures == 0 ? 0 : 1;
     }
@@ -1907,7 +1909,8 @@ internal static class HarnessProgram
         float3 bldPos = new float3(30f, 0f, 40f);
         em.AddComponentData(bld, new Game.Prefabs.PrefabRef { m_Prefab = bldPrefab });
         em.AddComponentData(bld, new Game.Objects.Transform { m_Position = bldPos, m_Rotation = quaternion.identity });
-        em.AddComponentData(bld, new Game.Buildings.Building());
+        Entity street = em.Make(7202);
+        em.AddComponentData(bld, new Game.Buildings.Building { m_RoadEdge = street });
 
         Entity snA = MakeJunctionAt(em, 7210, bldPos);
         Entity snB = MakeJunctionAt(em, 7211, bldPos + new float3(4f, 0f, 0f));
@@ -1947,7 +1950,7 @@ internal static class HarnessProgram
         Check(manager.HasPendingConnectionRefresh, "scenario 26: connection refresh queued after building restore");
         var bldPositions = new List<UndoBuildingRefreshTarget>();
         var netPositions = new List<float3>();
-        Check(manager.TryConsumeConnectionRefresh(bldPositions, netPositions) && bldPositions.Count == 1 && bldPositions[0].Position.Equals(bldPos) && bldPositions[0].Prefab == bldPrefab,
+        Check(manager.TryConsumeConnectionRefresh(bldPositions, netPositions) && bldPositions.Count == 1 && bldPositions[0].Position.Equals(bldPos) && bldPositions[0].Prefab == bldPrefab && bldPositions[0].OriginalRoadEdge == street,
             "scenario 26: consumed refresh list contains restored building position");
         Check(!manager.HasPendingConnectionRefresh, "scenario 26: refresh queue clears after consumption");
 
@@ -2674,6 +2677,9 @@ internal static class HarnessProgram
             // Curve 0: non-inverting LHT keeps curve direction (a.x = 20, d.x = 26), terrain at x=20 is 12.0 + 0.5 local = 12.5!
             Check(math.abs(courses[0].m_Curve.a.x - 20f) < 1e-4f && math.abs(courses[0].m_Curve.a.y - 12.5f) < 1e-4f,
                 "scenario 33 (inline): ground-following AdjustPosition samples terrain (12.0) + localCurve.a.y (0.5) = 12.5 without inverting");
+            Check(courses[0].m_StartPosition.m_Position.Equals(courses[0].m_Curve.a) &&
+                  courses[0].m_EndPosition.m_Position.Equals(courses[0].m_Curve.d),
+                "scenario 33 (inline): the road entrance node stays at the terrain-adjusted curve height");
             // Curve 1: self-loop combines IsFirst | IsLast on both endpoints
             var bothFlags = Game.Tools.CoursePosFlags.IsFirst | Game.Tools.CoursePosFlags.IsLast;
             Check((courses[1].m_StartPosition.m_Flags & bothFlags) == bothFlags &&
@@ -2733,8 +2739,10 @@ internal static class HarnessProgram
         var defCourses = ReadEmittedComponents<Game.Tools.NetCourse>(ecbDef3);
         var defCreators = ReadEmittedComponents<Game.Tools.CreationDefinition>(ecbDef3);
         Check(defCreators.Count == 1 && defCreators[0].m_Owner == liveUpgDef &&
-              defCourses.Count == 1 && math.distancesq(defCourses[0].m_StartPosition.m_Position, upg2LiveSnappedPos) < 1e-6f,
-            "scenario 33 (deferred): live-owner SubObjectUnit binds liveUpgDef and uses its live Transform");
+              defCourses.Count == 1 && math.distancesq(defCourses[0].m_StartPosition.m_Position.xz, upg2LiveSnappedPos.xz) < 1e-6f &&
+              math.abs(defCourses[0].m_StartPosition.m_Position.y - (10f + upg2LiveSnappedPos.x * 0.1f)) < 1e-4f &&
+              defCourses[0].m_StartPosition.m_Position.Equals(defCourses[0].m_Curve.a),
+            "scenario 33 (deferred): uses the live owner's horizontal placement and the sampled road height");
     }
 
     // -------------------------------------------------------------------------
@@ -3697,6 +3705,56 @@ internal static class HarnessProgram
             RunToCompletion(em, manager, restored);
             Check(restored.Count == 2, "scenario 44: both runs reconnect the same two recorded roads");
         }
+    }
+
+    private static void ScenarioSharedTerrainAdjustedEndpoints()
+    {
+        var em = new EntityManager();
+        Entity buildingPrefab = MakeObjectPrefab(em, 7800);
+        Entity roadPrefab = MakeNetPrefab(em, 7801);
+        em.AddComponentData(roadPrefab, new Game.Prefabs.NetGeometryData());
+        em.Buffer(buildingPrefab,
+            new Game.Prefabs.SubNet
+            {
+                m_Prefab = roadPrefab,
+                m_ParentMesh = new int2(2, -1),
+                m_NodeIndex = new int2(0, 1),
+                m_Curve = StraightLine(new float3(0f, 2f, 0f), new float3(10f, 0.5f, 0f)),
+            },
+            new Game.Prefabs.SubNet
+            {
+                m_Prefab = roadPrefab,
+                m_ParentMesh = new int2(-1, -1),
+                m_NodeIndex = new int2(1, 2),
+                m_Curve = StraightLine(new float3(10f, 1.5f, 0f), new float3(20f, 0f, 0f)),
+            });
+
+        Entity building = em.Make(7820);
+        em.AddComponentData(building, new Game.Prefabs.PrefabRef { m_Prefab = buildingPrefab });
+        em.AddComponentData(building, new Game.Buildings.Building());
+        em.AddComponentData(building, new Game.Objects.Transform { m_Position = new float3(30f, 20f, 40f), m_Rotation = quaternion.identity });
+        var roots = new HashSet<Entity> { building };
+        var manager = Capture(em, new DeletionPlan(roots, roots, new HashSet<Entity>(), new HashSet<Entity>(), new HashSet<Entity>()));
+        em.DestroyEntity(building);
+        Check(manager.StartUndo(UndoAssetMask.Buildings), "scenario 47: the undo starts");
+        var terrainSystem = new Game.Simulation.TerrainSystem
+        {
+            Data = new Game.Simulation.TerrainHeightData { isCreated = true, HeightSampler = p => 20f + (p.x - 30f) * 0.3f }
+        };
+        UnityEngine.Time.frameCount += 5;
+        var buffer = new EntityCommandBuffer();
+        manager.Step(em, buffer, terrainSystem, null, isLeftHandTraffic: false, out _);
+        var courses = ReadEmittedComponents<Game.Tools.NetCourse>(buffer);
+        Check(courses.Count == 2, "scenario 47: both attached roads are submitted");
+        if (courses.Count != 2) return;
+        Check(math.abs(courses[0].m_Curve.a.y - 22f) < 1e-4f &&
+            courses[0].m_StartPosition.m_Position.Equals(courses[0].m_Curve.a),
+            "scenario 47: the mesh anchor retains its original height and the curve endpoint matches it");
+        Check(math.abs(courses[0].m_Curve.d.y - 24f) < 1e-4f &&
+            courses[0].m_EndPosition.m_Position.Equals(courses[0].m_Curve.d) &&
+            courses[1].m_StartPosition.m_Position.Equals(courses[1].m_Curve.a) &&
+            courses[0].m_EndPosition.m_Position.Equals(courses[1].m_StartPosition.m_Position),
+            "scenario 47: the shared ground node uses sampled terrain plus one averaged local offset on both segments");
     }
 
 }

@@ -1103,7 +1103,7 @@ class DeletionRegression
             "FlushUndoConnectionRefresh marks adjacent external streets and LocalConnect SubNet nodes Updated without mutating ConnectedNode or internal SubNet edges");
         string accessRefreshBody = MethodBody(toolSource, "private bool RefreshRestoredBuildingAccess(", 2600);
         Check(tickUndoBody.Contains("RefreshRestoredBuildingAccess(barrier)") &&
-              flushBody.Contains("m_UndoAccessRefreshBuildings.Add(entity)") &&
+              flushBody.Contains("m_UndoAccessRefreshBuildings[entity]") &&
               accessRefreshBody.Contains("MarkBuildingSpawnLocationsUpdated(ecb, marked, building)") &&
               !accessRefreshBody.Contains("ConnectedNode"),
             "Restored buildings and vehicle spawns receive a separate update after street refresh");
