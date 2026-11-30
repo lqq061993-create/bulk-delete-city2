@@ -25,6 +25,8 @@ using GameObject = Game.Objects.Object;
 
 namespace MarqueeDelete
 {
+    internal struct UndoRestoreCarrier : IComponentData { }
+
     public sealed class MarqueeDeleteUndoSystem : GameSystemBase
     {
         private MarqueeDeleteToolSystem m_ToolSystem;
@@ -39,7 +41,7 @@ namespace MarqueeDelete
             m_OutputBarrier = World.GetOrCreateSystemManaged<ToolOutputBarrier>();
             m_OrphanedCarrierQuery = GetEntityQuery(new EntityQueryDesc
             {
-                All = new[] { ComponentType.ReadOnly<CreationDefinition>() },
+                All = new[] { ComponentType.ReadOnly<UndoRestoreCarrier>(), ComponentType.ReadOnly<CreationDefinition>() },
                 None = new[]
                 {
                     ComponentType.ReadOnly<Updated>(),
@@ -102,8 +104,31 @@ namespace MarqueeDelete
         }
     }
 
+    internal readonly struct UndoBuildingRefreshTarget
+    {
+        public readonly Entity Prefab;
+        public readonly float3 Position;
+        public readonly quaternion Rotation;
+        public readonly string OperationId;
+
+        public UndoBuildingRefreshTarget(Entity prefab, float3 position, quaternion rotation, string operationId)
+        {
+            Prefab = prefab;
+            Position = position;
+            Rotation = rotation;
+            OperationId = operationId;
+        }
+    }
+
     internal sealed class DeletionUndoManager
     {
+        private static Entity CreateUndoCarrier(EntityCommandBuffer buffer)
+        {
+            Entity carrier = buffer.CreateEntity();
+            buffer.AddComponent<UndoRestoreCarrier>(carrier);
+            return carrier;
+        }
+
         public const int MaxUndoSnapshots = 10;
         public const int MaxEntitiesPerSnapshot = 8000;
         private const int MaxRequestsPerStep = 16;
@@ -115,7 +140,7 @@ namespace MarqueeDelete
         /// road between the same junctions with the same prefab is not going to land inside this by chance.
         /// </summary>
         private const float OwnEdgeLengthTolerance = 0.05f;
-        private const float UninterruptedNodeDriftTolerance = 4.0f;
+        private const float RecordedNodeDriftTolerance = 4.0f;
 
         private enum UndoOperationKind { Boundary, Net, Area, Building, Upgrade, Object, BuildingUnit, SubObjectUnit }
         private struct UndoOperation
@@ -291,6 +316,15 @@ namespace MarqueeDelete
             public UndoCategoryCounts Counts => Meta != null ? Meta.Counts : default;
             public UndoCategoryCounts NotCaptured => Meta != null ? Meta.NotCaptured : default;
             public int TotalCount => Meta != null ? Meta.TotalCount : 0;
+            public string OperationId
+            {
+                get => (RawSnapshot as UndoSnapshot)?.OperationId;
+                set
+                {
+                    if (RawSnapshot is UndoSnapshot snapshot) snapshot.OperationId = value;
+                }
+            }
+
             public bool Truncated => Meta != null && Meta.Truncated;
             public bool HasOwnerTimeout => Meta != null && Meta.HasOwnerTimeout;
         }
@@ -301,7 +335,9 @@ namespace MarqueeDelete
             public readonly List<UndoAreaRecord> Areas = new List<UndoAreaRecord>();
             public readonly List<UndoBuildingRecord> Buildings = new List<UndoBuildingRecord>();
             public readonly List<UndoObjectRecord> Objects = new List<UndoObjectRecord>();
-            public readonly List<float3> SubmittedBuildingPositions = new List<float3>();
+            public string OperationId;
+            public readonly List<UndoBuildingRefreshTarget> SubmittedBuildings = new List<UndoBuildingRefreshTarget>();
+            public readonly List<float3> SubmittedNetPositions = new List<float3>();
 
             public UndoCategoryCounts Counts;
             public UndoCategoryCounts NotCaptured;
@@ -384,7 +420,7 @@ namespace MarqueeDelete
         {
             public readonly Dictionary<Entity, FrozenRootRecord> Roots = new Dictionary<Entity, FrozenRootRecord>();
             public readonly HashSet<Entity> RecordedRoots = new HashSet<Entity>();
-            public readonly HashSet<Entity> SkippedByBudget = new HashSet<Entity>();
+            public readonly Dictionary<Entity, SelectionCategory> SkippedByBudget = new Dictionary<Entity, SelectionCategory>();
             public readonly List<FrozenRootRecord> SubmittedNets = new List<FrozenRootRecord>();
             public readonly List<FrozenRootRecord> SubmittedBuildings = new List<FrozenRootRecord>();
             public readonly List<FrozenRootRecord> SubmittedAreas = new List<FrozenRootRecord>();
@@ -395,7 +431,7 @@ namespace MarqueeDelete
             public int ObjectWeight;
             public int FrozenTotalWeight;
             public bool FrozenTruncated;
-            public bool AnySubmittedSkippedByBudget;
+            public UndoCategoryCounts SubmittedSkippedByBudget;
 
             public int SubmittedWeightUpToTier(int tier) => tier switch
             {
@@ -435,7 +471,7 @@ namespace MarqueeDelete
         private int m_NextAllowedFrame;
         private int m_LastStepFrame = -1;
         private int m_LastObservedFrame = -1;
-        private readonly List<float3> m_PendingRefreshBuildingPositions = new List<float3>();
+        private readonly List<UndoBuildingRefreshTarget> m_PendingRefreshBuildings = new List<UndoBuildingRefreshTarget>();
         private readonly List<float3> m_PendingRefreshNetPositions = new List<float3>();
 
         private UndoOperation? m_WaitingOperation;
@@ -542,36 +578,23 @@ namespace MarqueeDelete
             m_Tracker.ClearNonAlertFinishedNotice();
         }
 
-        public bool HasPendingConnectionRefresh => m_PendingRefreshBuildingPositions.Count > 0 || m_PendingRefreshNetPositions.Count > 0;
+        public bool HasPendingConnectionRefresh => m_PendingRefreshBuildings.Count > 0 || m_PendingRefreshNetPositions.Count > 0;
 
-        public bool TryConsumeConnectionRefresh(List<float3> buildingPositions, List<float3> netPositions)
+        public bool TryConsumeConnectionRefresh(List<UndoBuildingRefreshTarget> buildings, List<float3> netPositions)
         {
             if (!HasPendingConnectionRefresh) return false;
-            if (buildingPositions != null) buildingPositions.AddRange(m_PendingRefreshBuildingPositions);
+            if (buildings != null) buildings.AddRange(m_PendingRefreshBuildings);
             if (netPositions != null) netPositions.AddRange(m_PendingRefreshNetPositions);
-            m_PendingRefreshBuildingPositions.Clear();
+            m_PendingRefreshBuildings.Clear();
             m_PendingRefreshNetPositions.Clear();
             return true;
         }
 
         private void QueueConnectionRefresh(UndoSnapshot snap)
         {
-            m_PendingRefreshBuildingPositions.Clear();
-            m_PendingRefreshNetPositions.Clear();
             if (snap == null) return;
-            m_PendingRefreshBuildingPositions.AddRange(snap.SubmittedBuildingPositions);
-            if ((snap.ActiveMask & UndoAssetMask.Networks) != 0 && snap.Nets.Count > 0)
-            {
-                for (int i = 0; i < snap.Nets.Count; i++)
-                {
-                    Bezier4x3 c = snap.Nets[i].Curve;
-                    float3 mid = 0.125f * c.a + 0.375f * c.b + 0.375f * c.c + 0.125f * c.d;
-                    if (IsFinite(mid))
-                    {
-                        m_PendingRefreshNetPositions.Add(mid);
-                    }
-                }
-            }
+            m_PendingRefreshBuildings.AddRange(snap.SubmittedBuildings);
+            m_PendingRefreshNetPositions.AddRange(snap.SubmittedNetPositions);
         }
 
         public bool DismissFinishedNotice()
@@ -583,13 +606,13 @@ namespace MarqueeDelete
         {
             if (!HasActiveUndo) return false;
 
-            m_Tracker.ActiveSnapshot?.Operations?.Dispose();
+            UndoSnapshot snapshot = m_Tracker.ActiveSnapshot;
+            snapshot?.Operations?.Dispose();
+            QueueConnectionRefresh(snapshot);
             m_Tracker.FailActive("UndoStopped");
             m_FrozenBatchCapture = null;
             m_WaitingOperation = null;
             m_OwnerWaitStarted = -1;
-            m_PendingRefreshBuildingPositions.Clear();
-            m_PendingRefreshNetPositions.Clear();
             InvalidateLiveSpatialCaches();
             m_ResolvedOwners.Clear();
             m_FailedOwners.Clear();
@@ -607,7 +630,7 @@ namespace MarqueeDelete
             m_Tracker.ClearAll();
             m_DeletionCapture = null;
             m_FrozenBatchCapture = null;
-            m_PendingRefreshBuildingPositions.Clear();
+            m_PendingRefreshBuildings.Clear();
             m_PendingRefreshNetPositions.Clear();
             InvalidateLiveSpatialCaches();
             m_ResolvedOwners.Clear();
@@ -673,13 +696,21 @@ namespace MarqueeDelete
             return ordered;
         }
 
-        public void PrepareBatchedCapture(EntityManager em, DeletionPlan fullPlan)
+        private static SelectionCategory BudgetCategory(EntityManager em, Entity entity)
+        {
+            if (em.HasComponent<Edge>(entity)) return SelectionCategory.Network;
+            if (em.HasComponent<Building>(entity)) return SelectionCategory.Building;
+            if (em.HasComponent<Area>(entity)) return SelectionCategory.Area;
+            return ClassifyObjectCategory(em, entity);
+        }
+
+        public bool PrepareBatchedCapture(EntityManager em, DeletionPlan fullPlan)
         {
             m_FrozenBatchCapture = null;
             m_DeletionCapture = null;
             if (HasActiveUndo || fullPlan == null || fullPlan.Submitted.Count == 0)
             {
-                return;
+                return false;
             }
 
             var frozen = new FrozenBatchCapture();
@@ -692,7 +723,7 @@ namespace MarqueeDelete
                 if (totalWeight >= MaxEntitiesPerSnapshot)
                 {
                     frozen.FrozenTruncated = true;
-                    frozen.SkippedByBudget.Add(entity);
+                    frozen.SkippedByBudget.Add(entity, BudgetCategory(em, entity));
                     continue;
                 }
 
@@ -712,6 +743,12 @@ namespace MarqueeDelete
 
             frozen.FrozenTotalWeight = totalWeight;
             m_FrozenBatchCapture = frozen;
+            return frozen.FrozenTruncated;
+        }
+
+        public void DiscardPreparedCapture()
+        {
+            m_FrozenBatchCapture = null;
         }
 
         public void RecordSubmittedBatch(EntityManager em, DeletionPlan submittedPlan)
@@ -743,16 +780,16 @@ namespace MarqueeDelete
                     continue;
                 }
 
-                if (frozen.SkippedByBudget.Contains(entity))
+                if (frozen.SkippedByBudget.TryGetValue(entity, out SelectionCategory category))
                 {
-                    frozen.AnySubmittedSkippedByBudget = true;
+                    frozen.SubmittedSkippedByBudget.Add(category, 1);
                     continue;
                 }
 
                 int tier = GetCapturePriorityTier(em, entity);
                 if (frozen.SubmittedWeightUpToTier(tier) >= MaxEntitiesPerSnapshot)
                 {
-                    frozen.AnySubmittedSkippedByBudget = true;
+                    frozen.SubmittedSkippedByBudget.Add(BudgetCategory(em, entity), 1);
                     continue;
                 }
 
@@ -783,7 +820,8 @@ namespace MarqueeDelete
                 if (recordedWeight >= MaxEntitiesPerSnapshot)
                 {
                     snapshot.Truncated = true;
-                    break;
+                    snapshot.NotCaptured.Add(BudgetCategory(em, ordered[i]), 1);
+                    continue;
                 }
 
                 Entity entity = ordered[i];
@@ -999,7 +1037,15 @@ namespace MarqueeDelete
                 if (recordedWeight >= MaxEntitiesPerSnapshot)
                 {
                     snapshot.Truncated = true;
-                    break;
+                    FrozenRootRecord omitted = records[i];
+                    switch (omitted.Kind)
+                    {
+                        case UndoOperationKind.Net: snapshot.NotCaptured.Networks++; break;
+                        case UndoOperationKind.Building: snapshot.NotCaptured.Buildings += 1 + omitted.BuildingChildNotCaptured; break;
+                        case UndoOperationKind.Area: snapshot.NotCaptured.Areas++; break;
+                        case UndoOperationKind.Object: snapshot.NotCaptured.Add(omitted.ObjCategory, 1); break;
+                    }
+                    continue;
                 }
 
                 FrozenRootRecord rec = records[i];
@@ -1039,7 +1085,8 @@ namespace MarqueeDelete
                 if (recordedWeight >= MaxEntitiesPerSnapshot)
                 {
                     snapshot.Truncated = true;
-                    break;
+                    snapshot.NotCaptured.Add(BudgetCategory(em, entity), 1);
+                    continue;
                 }
 
                 int tempWeight = recordedWeight;
@@ -1060,7 +1107,7 @@ namespace MarqueeDelete
         internal static DetachedSnapshot MergeDetachedSnapshots(DetachedSnapshot dstWrap, DetachedSnapshot srcWrap)
         {
             UndoSnapshot src = srcWrap?.RawSnapshot as UndoSnapshot;
-            if (src == null || src.TotalCount <= 0)
+            if (src == null || (src.TotalCount <= 0 && src.NotCaptured.Total <= 0))
             {
                 return dstWrap;
             }
@@ -1073,6 +1120,8 @@ namespace MarqueeDelete
             if (dst.TotalCount + src.TotalCount > MaxEntitiesPerSnapshot)
             {
                 dst.Truncated = true;
+                dst.NotCaptured.Add(src.Counts);
+                dst.NotCaptured.Add(src.NotCaptured);
                 return dstWrap;
             }
 
@@ -1086,12 +1135,7 @@ namespace MarqueeDelete
             dst.Counts.Trees += src.Counts.Trees;
             dst.Counts.Props += src.Counts.Props;
             dst.Counts.Decals += src.Counts.Decals;
-            dst.NotCaptured.Buildings += src.NotCaptured.Buildings;
-            dst.NotCaptured.Networks += src.NotCaptured.Networks;
-            dst.NotCaptured.Areas += src.NotCaptured.Areas;
-            dst.NotCaptured.Trees += src.NotCaptured.Trees;
-            dst.NotCaptured.Props += src.NotCaptured.Props;
-            dst.NotCaptured.Decals += src.NotCaptured.Decals;
+            dst.NotCaptured.Add(src.NotCaptured);
             dst.TotalCount += src.TotalCount;
             dst.Truncated |= src.Truncated;
             return dstWrap;
@@ -1115,9 +1159,10 @@ namespace MarqueeDelete
             {
                 snapshot ??= new UndoSnapshot();
                 int recordedWeight = snapshot.TotalCount;
-                if (frozen.AnySubmittedSkippedByBudget)
+                if (frozen.SubmittedSkippedByBudget.Total > 0)
                 {
                     snapshot.Truncated = true;
+                    snapshot.NotCaptured.Add(frozen.SubmittedSkippedByBudget);
                 }
 
                 AppendSubmittedTier(snapshot, frozen.SubmittedNets, ref recordedWeight);
@@ -1149,6 +1194,7 @@ namespace MarqueeDelete
             var remainder = new UndoSnapshot
             {
                 Counts = counts,
+                OperationId = original.OperationId,
                 NotCaptured = original.NotCaptured.Filter(mask),
                 TotalCount = counts.Total,
                 Truncated = original.Truncated,
@@ -1177,7 +1223,7 @@ namespace MarqueeDelete
             m_JunctionScans = 0;
             m_JunctionSnapshotNodes = 0;
 
-            m_PendingRefreshBuildingPositions.Clear();
+            m_PendingRefreshBuildings.Clear();
             m_PendingRefreshNetPositions.Clear();
             InvalidateLiveSpatialCaches();
             m_ResolvedOwners.Clear();
@@ -1245,7 +1291,7 @@ namespace MarqueeDelete
                 return true;
             }
 
-            m_PendingRefreshBuildingPositions.Clear();
+            m_PendingRefreshBuildings.Clear();
             m_PendingRefreshNetPositions.Clear();
             InvalidateLiveSpatialCaches();
             m_ResolvedOwners.Clear();
@@ -1341,19 +1387,22 @@ namespace MarqueeDelete
             {
                 MarqueeDeleteToolSystem.AppendStatusLine("[State: undo-blocked, Reason: UndoRebuild " + MarqueeDeleteToolSystem.TierFor(CompatibilityGroup.UndoRebuild) + ", Stage: emit]");
                 m_WaitingOperation = null;
+                UndoSnapshot blockedSnapshot = m_Tracker.ActiveSnapshot;
+                blockedSnapshot?.Operations?.Dispose();
+                QueueConnectionRefresh(blockedSnapshot);
                 m_Tracker.FailActive("UndoUnavailable");
                 completed = true;
                 return true;
             }
 
             m_LastStepFrame = frame;
+            long started = Stopwatch.GetTimestamp();
             EnsurePreExistingSnapshot(em);
             var snap = m_Tracker.ActiveSnapshot;
 
             // Resume preflight additionally matches rebuilt edges across all remaining segments.
             // Every emission also checks the live endpoints it resolves.
             EnsureNetVerdicts(em, snap);
-            long started = Stopwatch.GetTimestamp();
             double budget = StepTimeBudgetMs * Stopwatch.Frequency / 1000.0;
             int attempted = 0, buildings = 0, networks = 0;
             bool waiting = false, saturated = false, emittedBuildingWithSubNets = false, hitBoundary = false;
@@ -1449,9 +1498,8 @@ namespace MarqueeDelete
                                     (op.HasOwner || (NetLinksIntact(em, op.Net, op.NetIndex, snap) && LaneEvidenceConfirmed(op.Net)));
                             if (valid)
                             {
-                                float liveNodeTolerance = snap.Verdicts == null ? 2.0f : NetConnectivityPolicy.EndpointTolerance;
                                 Entity submittedStart, submittedEnd;
-                                if (EmitNetRecord(em, ecb, op.Net, op.HasOwner, owner, liveNodeTolerance, out submittedStart, out submittedEnd, snap))
+                                if (EmitNetRecord(em, ecb, op.Net, op.HasOwner, owner, 2.0f, out submittedStart, out submittedEnd, snap))
                                 {
                                     if (!op.HasOwner)
                                     {
@@ -1469,6 +1517,8 @@ namespace MarqueeDelete
                                             RecordedEndPos = op.Net.EndPos,
                                         });
                                         snap.EmittedNetIndices.Add(op.NetIndex);
+                                        Bezier4x3 curve = op.Net.Curve;
+                                        snap.SubmittedNetPositions.Add(0.125f * (curve.a + curve.d) + 0.375f * (curve.b + curve.c));
                                     }
                                 }
                                 else
@@ -2056,6 +2106,7 @@ namespace MarqueeDelete
             public bool JunctionFound;
             public bool HasNetNode;
             public Entity Junction;
+            public Entity RecordedNode;
             public Entity[] ActualIds;
             public int ActualLinks;
         }
@@ -2076,6 +2127,7 @@ namespace MarqueeDelete
             };
 
             Entity node = isStart ? rec.StartNode : rec.EndNode;
+            probe.RecordedNode = node;
             if (node == Entity.Null || !em.Exists(node) || em.HasComponent<Deleted>(node))
             {
                 Entity replacement;
@@ -2114,7 +2166,8 @@ namespace MarqueeDelete
             return NetConnectivityPolicy.EvaluateEndpoint(
                 probe.RecordedPos.x, probe.RecordedPos.z, netNode.m_Position.x, netNode.m_Position.z,
                 probe.RecordedIds, actualIds,
-                probe.RecordedLinks, actualLinks, NetConnectivityPolicy.EndpointTolerance);
+                probe.RecordedLinks, actualLinks, probe.Junction == probe.RecordedNode
+                    ? RecordedNodeDriftTolerance : NetConnectivityPolicy.EndpointTolerance);
         }
 
         /// <summary>
@@ -2139,34 +2192,16 @@ namespace MarqueeDelete
         /// </summary>
         private bool NetLinksIntact(EntityManager em, in UndoNetRecord rec, int netIndex, UndoSnapshot snap)
         {
-            if (snap.Verdicts == null)
-            {
-                bool startOk = PositionAllowsRebuild(em, rec.StartNode, rec.StartPos, UninterruptedNodeDriftTolerance, out float startDrift);
-                bool endOk = PositionAllowsRebuild(em, rec.EndNode, rec.EndPos, UninterruptedNodeDriftTolerance, out float endDrift);
-                float maxDrift = startDrift > endDrift ? startDrift : endDrift;
-                if (maxDrift > m_MaxNetPosDrift) m_MaxNetPosDrift = maxDrift;
-                if (startOk && endOk)
-                {
-                    return true;
-                }
-
-                m_NetPositionRejected++;
-                return false;
-            }
-
-            // The cache says "this junction is still the one that was recorded"; it cannot say the
-            // junction is still where it was. A resume judges identity once, at the moment the player
-            // resumes, and the batches that follow can still see the world move, so position is
-            // re-checked here on every batch. This is not an identity read: it is two component reads.
-            bool resumeStartOk = PositionAllowsRebuild(em, rec.StartNode, rec.StartPos, NetConnectivityPolicy.EndpointTolerance, out float resumeStartDrift);
-            bool resumeEndOk = PositionAllowsRebuild(em, rec.EndNode, rec.EndPos, NetConnectivityPolicy.EndpointTolerance, out float resumeEndDrift);
-            float resumeDrift = resumeStartDrift > resumeEndDrift ? resumeStartDrift : resumeEndDrift;
-            if (resumeDrift > m_MaxNetPosDrift) m_MaxNetPosDrift = resumeDrift;
-            if (!resumeStartOk || !resumeEndOk)
+            bool startOk = PositionAllowsRebuild(em, rec.StartNode, rec.StartPos, RecordedNodeDriftTolerance, out float startDrift);
+            bool endOk = PositionAllowsRebuild(em, rec.EndNode, rec.EndPos, RecordedNodeDriftTolerance, out float endDrift);
+            float maxDrift = startDrift > endDrift ? startDrift : endDrift;
+            if (maxDrift > m_MaxNetPosDrift) m_MaxNetPosDrift = maxDrift;
+            if (!startOk || !endOk)
             {
                 m_NetPositionRejected++;
                 return false;
             }
+            if (snap.Verdicts == null) return true;
 
             NetLinkStatus start, end;
             if (!snap.Verdicts.TryGet(netIndex, out start, out end))
@@ -2193,10 +2228,8 @@ namespace MarqueeDelete
         }
 
         /// <summary>
-        /// Position check for a still-live recorded junction. On an uninterrupted undo CS2's own
-        /// intersection geometry update can shift a surviving boundary node slightly when adjacent
-        /// edges are removed, so a wider tolerance is used and the rebuilt curve snaps onto the
-        /// node's live position; after a pause/resume the stricter EndpointTolerance still applies.
+        /// The game can shift a surviving boundary node when it regenerates a junction.
+        /// Reuse its live position only after checking both its identity and live neighbors.
         /// </summary>
         private static bool PositionAllowsRebuild(EntityManager em, Entity node, float3 recorded, float tolerance, out float drift)
         {
@@ -2426,7 +2459,7 @@ namespace MarqueeDelete
                     shape.End == known ? shape.Start : Entity.Null;
                 float3 recordedFarEnd = startUnknown ? emitted.RecordedStartPos : emitted.RecordedEndPos;
                 return TryReadJunctionPosition(em, farEnd, out float3 position) &&
-                       Distance3(position, recordedFarEnd) <= UninterruptedNodeDriftTolerance ? 2 : 0;
+                       Distance3(position, recordedFarEnd) <= RecordedNodeDriftTolerance ? 2 : 0;
             }
 
             return EdgeMeetsRecordedGeometry(em, shape, emitted) ? 3 : 0;
@@ -3005,7 +3038,7 @@ namespace MarqueeDelete
             if (snap == null) return;
             string driftSuffix = m_MaxNetPosDrift > 0.05f ? $", MaxPosDrift: {m_MaxNetPosDrift:F2}m" : string.Empty;
             MarqueeDeleteToolSystem.AppendStatusLine(
-                $"[State: undo-restore, Restored: {snap.RestoredCount}, Skipped: {snap.SkippedCount}, Total: {snap.TotalCount}, " +
+                $"[State: undo-restore, Operation: {snap.OperationId ?? "native"}, Submitted: {snap.RestoredCount}, Restored: {snap.RestoredCount}, Skipped: {snap.SkippedCount}, Total: {snap.TotalCount}, NotCaptured: {snap.NotCaptured.Total}, " +
                 $"AmbiguousOwners: {m_AmbiguousOwners}, ConnectivitySkips: {m_ConnectivitySkips}, OccupiedLots: {m_OccupiedRestores}, " +
                 $"LaneUnconfirmed: {m_LaneUnconfirmed}, NetIdentityRejected: {m_NetIdentityRejected}, " +
                 $"NetPositionRejected: {m_NetPositionRejected}, NetVerdictMiss: {m_NetVerdictMisses}{driftSuffix}]");
@@ -3576,7 +3609,7 @@ namespace MarqueeDelete
                     m_FixedIndex = -1,
                 };
 
-                Entity nodeCarrier = ecb.CreateEntity();
+                Entity nodeCarrier = CreateUndoCarrier(ecb);
                 ecb.AddComponent(nodeCarrier, new CreationDefinition
                 {
                     m_Prefab = rec.Prefab,
@@ -3714,7 +3747,7 @@ namespace MarqueeDelete
                 m_FixedIndex = -1,
             };
 
-            Entity carrier = ecb.CreateEntity();
+            Entity carrier = CreateUndoCarrier(ecb);
             ecb.AddComponent(carrier, new CreationDefinition
             {
                 m_Prefab = rec.Prefab,
@@ -3990,7 +4023,7 @@ namespace MarqueeDelete
                     m_FixedIndex = -1,
                 };
 
-                Entity nodeCarrier = ecb.CreateEntity();
+                Entity nodeCarrier = CreateUndoCarrier(ecb);
                 ecb.AddComponent(nodeCarrier, new CreationDefinition
                 {
                     m_Prefab = rec.Prefab,
@@ -4012,7 +4045,7 @@ namespace MarqueeDelete
             if (!rec.StartNodeOwnedByParent)
             {
                 if (rec.StartNode != Entity.Null && em.Exists(rec.StartNode) && !em.HasComponent<Deleted>(rec.StartNode) &&
-                    PositionAllowsRebuild(em, rec.StartNode, rec.StartPos, UninterruptedNodeDriftTolerance, out _))
+                    PositionAllowsRebuild(em, rec.StartNode, rec.StartPos, RecordedNodeDriftTolerance, out _))
                 {
                     startEntity = rec.StartNode;
                 }
@@ -4026,7 +4059,7 @@ namespace MarqueeDelete
             if (!rec.EndNodeOwnedByParent)
             {
                 if (rec.EndNode != Entity.Null && em.Exists(rec.EndNode) && !em.HasComponent<Deleted>(rec.EndNode) &&
-                    PositionAllowsRebuild(em, rec.EndNode, rec.EndPos, UninterruptedNodeDriftTolerance, out _))
+                    PositionAllowsRebuild(em, rec.EndNode, rec.EndPos, RecordedNodeDriftTolerance, out _))
                 {
                     endEntity = rec.EndNode;
                 }
@@ -4110,7 +4143,7 @@ namespace MarqueeDelete
                 m_FixedIndex = -1,
             };
 
-            Entity carrier = ecb.CreateEntity();
+            Entity carrier = CreateUndoCarrier(ecb);
             ecb.AddComponent(carrier, new CreationDefinition
             {
                 m_Prefab = rec.Prefab,
@@ -4137,7 +4170,7 @@ namespace MarqueeDelete
                 return false;
             }
 
-            Entity carrier = ecb.CreateEntity();
+            Entity carrier = CreateUndoCarrier(ecb);
             ecb.AddComponent(carrier, new CreationDefinition
             {
                 m_Prefab = rec.Prefab,
@@ -4175,7 +4208,7 @@ namespace MarqueeDelete
             }
 
             quaternion inverse = math.inverse(parentBld.Rotation);
-            Entity upgCarrier = ecb.CreateEntity();
+            Entity upgCarrier = CreateUndoCarrier(ecb);
             ecb.AddComponent(upgCarrier, new CreationDefinition
             {
                 m_Prefab = upg.Prefab,
@@ -4422,7 +4455,7 @@ namespace MarqueeDelete
                 int seed = unchecked((baseSeed * 397) ^ (i + 1) ^ sn.m_Prefab.Index);
                 if (seed == 0) seed = i + 1;
 
-                Entity carrier = ecb.CreateEntity();
+                Entity carrier = CreateUndoCarrier(ecb);
                 ecb.AddComponent(carrier, new CreationDefinition
                 {
                     m_Prefab = sn.m_Prefab,
@@ -4701,7 +4734,7 @@ namespace MarqueeDelete
                 return;
             }
 
-            Entity carrier = ecb.CreateEntity();
+            Entity carrier = CreateUndoCarrier(ecb);
             ecb.AddComponent(carrier, new CreationDefinition
             {
                 m_Prefab = rec.Prefab,
@@ -4741,7 +4774,7 @@ namespace MarqueeDelete
                 flags |= CreationFlags.Attach;
             }
 
-            Entity carrier = ecb.CreateEntity();
+            Entity carrier = CreateUndoCarrier(ecb);
             ecb.AddComponent(carrier, new CreationDefinition
             {
                 m_Prefab = rec.Prefab,
@@ -4764,7 +4797,7 @@ namespace MarqueeDelete
             });
             ecb.AddComponent<Updated>(carrier);
             ecb.AddComponent<Deleted>(carrier);
-            snapshot.SubmittedBuildingPositions.Add(rec.Position);
+            snapshot.SubmittedBuildings.Add(new UndoBuildingRefreshTarget(rec.Prefab, rec.Position, rec.Rotation, snapshot.OperationId));
 
         }
 
@@ -4793,7 +4826,7 @@ namespace MarqueeDelete
                 localRot = quaternion.identity;
             }
 
-            Entity upgCarrier = ecb.CreateEntity();
+            Entity upgCarrier = CreateUndoCarrier(ecb);
             ecb.AddComponent(upgCarrier, new CreationDefinition
             {
                 m_Prefab = upg.Prefab,
@@ -4842,7 +4875,7 @@ namespace MarqueeDelete
                 ? UndoMath.TreeToDefinitionAge((byte)rec.TreeState, rec.TreeGrowth)
                 : 0f;
 
-            Entity carrier = ecb.CreateEntity();
+            Entity carrier = CreateUndoCarrier(ecb);
             ecb.AddComponent(carrier, new CreationDefinition
             {
                 m_Prefab = rec.Prefab,

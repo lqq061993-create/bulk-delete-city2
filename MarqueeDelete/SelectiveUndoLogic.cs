@@ -45,6 +45,16 @@ namespace MarqueeDelete
             }
         }
 
+        internal void Add(UndoCategoryCounts counts)
+        {
+            Buildings += counts.Buildings;
+            Networks += counts.Networks;
+            Areas += counts.Areas;
+            Trees += counts.Trees;
+            Props += counts.Props;
+            Decals += counts.Decals;
+        }
+
         public int GetFilteredSum(UndoAssetMask mask) => Filter(mask).Total;
 
         public UndoCategoryCounts Filter(UndoAssetMask mask)

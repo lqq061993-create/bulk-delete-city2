@@ -218,6 +218,7 @@ try {
     Write-Host "[4/5] 暂存到 publish/" -ForegroundColor Yellow
     Invoke-Step -Title "publish.ps1 -Mode NewVersion -DryRun" -FilePath $pwshExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $root 'publish.ps1'), '-Mode', 'NewVersion', '-DryRun', '-StagePath', $stagePath, '-UiStagePath', $uiStage) -ShowLast 6
     $staged = $true
+    Write-Host ("Staged package     : " + $stagePath)
 
     if ($Upload) {
         Write-Host "[5/5] 上传" -ForegroundColor Yellow

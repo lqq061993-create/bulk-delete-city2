@@ -26,8 +26,8 @@ pwsh -NoProfile -File .\release_publish.ps1 -DryRun
 # 2. 构建并暂存到 publish/（不上传）
 pwsh -NoProfile -File .\release_publish.ps1
 
-# 3. 真正上传（需用户明确授权）
-pwsh -NoProfile -File .\release_publish.ps1 -Upload
+# 3. 审阅后上传同一份暂存包，替换为步骤 2 输出的目录
+pwsh -NoProfile -File .\publish.ps1 -Mode NewVersion -UseStaged -StagePath '.\publish\release-<ID>\content'
 ```
 
 脚本会：
@@ -37,7 +37,7 @@ pwsh -NoProfile -File .\release_publish.ps1 -Upload
 4. 暂存到 `publish/`
 5. **无论成功失败，finally 里都把版本号切回本地版并重建**
 
-所以 `dist/` 永远是本地版，`publish/` 是发布版。
+`dist/` 保留本地版。每个发布目录都有自己的内容、发布元数据和哈希清单，可以单独验收后上传。
 
 ## 版本一致性检查
 

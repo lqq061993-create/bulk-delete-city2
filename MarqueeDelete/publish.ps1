@@ -73,14 +73,17 @@ if (-not $StagePath) { $StagePath = Join-Path $root "publish\$name" }
 if (-not $UiStagePath) { $UiStagePath = Join-Path $root "dist\_ui_stage" }
 $stage = [IO.Path]::GetFullPath($StagePath)
 $manifest = "$stage.sha256.json"
-$configPath = Join-Path $root 'Properties\PublishConfiguration.xml'
+$sourceConfig = Join-Path $root 'Properties\PublishConfiguration.xml'
+$metadata = "$stage.metadata"
+$configPath = Join-Path $metadata 'Properties\PublishConfiguration.xml'
 
 function Get-StageManifest {
     $hashes = [ordered]@{}
-    $hashes['publish-config'] = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash
-    foreach ($file in (Get-ChildItem -LiteralPath $stage -Recurse -File -Force | Sort-Object FullName)) {
-        $key = 'content/' + [IO.Path]::GetRelativePath($stage, $file.FullName).Replace('\', '/')
-        $hashes[$key] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+    foreach ($folder in @(@{ Name = 'content'; Path = $stage }, @{ Name = 'metadata'; Path = $metadata })) {
+        foreach ($file in (Get-ChildItem -LiteralPath $folder.Path -Recurse -File -Force | Sort-Object FullName)) {
+            $key = $folder.Name + '/' + [IO.Path]::GetRelativePath($folder.Path, $file.FullName).Replace('\', '/')
+            $hashes[$key] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+        }
     }
     return ($hashes | ConvertTo-Json -Compress)
 }
@@ -116,18 +119,24 @@ if (-not $UseStaged) {
         throw "UI bundle $uiBundle is older than UI sources ($($newerUi[0].Name)). Re-run 'npm run build' in ui\ with CSII_USERDATAPATH=$root\dist\_ui_stage."
     }
 
-    if (-not (Test-Path -LiteralPath $configPath)) { throw "Missing $configPath" }
+    if (-not (Test-Path -LiteralPath $sourceConfig)) { throw "Missing $sourceConfig" }
 
-    [xml]$cfg = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8
+    [xml]$cfg = Get-Content -LiteralPath $sourceConfig -Raw -Encoding UTF8
     $modId = [string]$cfg.Publish.ModId.Value
     if ($Mode -ne 'Publish' -and [string]::IsNullOrWhiteSpace($modId)) {
         throw "Mode '$Mode' requires <ModId Value=`"...`"/> in PublishConfiguration.xml. Run -Mode Publish first and copy the printed Id back."
     }
 
-    # ------------------------------------------------------ preflight: thumbnail
-    $thumb = Join-Path $root ([string]$cfg.Publish.Thumbnail.Value)
-    if (-not (Test-Path -LiteralPath $thumb)) {
-        throw "Thumbnail not found: $thumb`nRun the thumbnail generator (Properties\make-thumbnail.py) or set <Thumbnail Value=...> to an existing PNG."
+    $mediaPaths = @($cfg.Publish.Thumbnail) + @($cfg.Publish.Screenshot)
+    foreach ($media in $mediaPaths) {
+        $relative = [string]$media.Value
+        if ([string]::IsNullOrWhiteSpace($relative) -or [IO.Path]::IsPathRooted($relative) -or
+            ($relative -split '[/\\]') -contains '..') {
+            throw "Publish media must use a path relative to the project: $relative"
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $root $relative) -PathType Leaf)) {
+            throw "Publish media not found: $relative"
+        }
     }
 
     # --------------------------------------------------- preflight: validations
@@ -151,9 +160,11 @@ if (-not $UseStaged) {
 }
 
 if (-not $UseStaged) {
-    if (Test-Path -LiteralPath $stage) {
-        if ($PSBoundParameters.ContainsKey('StagePath')) { throw "Stage already exists: $stage" }
-        Remove-Item -LiteralPath $stage -Recurse -Force
+    foreach ($directory in $stage, $metadata) {
+        if (Test-Path -LiteralPath $directory) {
+            if ($PSBoundParameters.ContainsKey('StagePath')) { throw "Stage already exists: $directory" }
+            Remove-Item -LiteralPath $directory -Recurse -Force
+        }
     }
     if (-not (Test-Path -LiteralPath (Join-Path $uiContent "$name.css") -PathType Leaf)) {
         throw "Missing UI stylesheet in $uiContent"
@@ -164,6 +175,19 @@ if (-not $UseStaged) {
     if (Test-Path -LiteralPath $pdb) { Copy-Item -LiteralPath $pdb -Destination $stage }
     Get-ChildItem -LiteralPath $uiContent -Force | Copy-Item -Destination $stage -Recurse
     Copy-Item -LiteralPath (Join-Path $root 'mod.json') -Destination $stage
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $configPath) | Out-Null
+    Copy-Item -LiteralPath $sourceConfig -Destination $configPath
+    foreach ($media in $mediaPaths) {
+        $relative = [string]$media.Value
+        $destination = Join-Path $metadata $relative
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $root $relative) -Destination $destination
+    }
+    $verification = Join-Path $root 'verification.json'
+    if (Test-Path -LiteralPath $verification -PathType Leaf) {
+        Copy-Item -LiteralPath $verification -Destination $metadata
+    }
+
     Set-Content -LiteralPath $manifest -Value (Get-StageManifest) -Encoding UTF8
 }
 
@@ -192,7 +216,7 @@ if ($DryRun) {
 }
 
 Write-Host "Launching ModPublisher..." -ForegroundColor Yellow
-Push-Location -LiteralPath $root
+Push-Location -LiteralPath $metadata
 try {
     & $publisher @pubArgs
     $code = $LASTEXITCODE

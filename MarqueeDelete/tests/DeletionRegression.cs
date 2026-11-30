@@ -700,10 +700,10 @@ class DeletionRegression
             "The emitted record keeps the submitted endpoints, not the recorded junctions");
         Check(undoSourceForVerdicts.Contains("Entity known = startUnknown ? emitted.SubmittedEnd : emitted.SubmittedStart;") &&
               undoSourceForVerdicts.Contains("TryReadJunctionPosition(em, farEnd, out float3 position)") &&
-              undoSourceForVerdicts.Contains("Distance3(position, recordedFarEnd) <= UninterruptedNodeDriftTolerance"),
+              undoSourceForVerdicts.Contains("Distance3(position, recordedFarEnd) <= RecordedNodeDriftTolerance"),
             "A dead-end rebuild requires the submitted endpoint and a compatible position for the other end");
         int liveCheck = emitRecordBody.IndexOf("LiveNetLinksIntact(em, rec, startEntity, endEntity, snapshot)", StringComparison.Ordinal);
-        int creation = emitRecordBody.IndexOf("Entity carrier = ecb.CreateEntity();", StringComparison.Ordinal);
+        int creation = emitRecordBody.IndexOf("Entity carrier = CreateUndoCarrier(ecb);", StringComparison.Ordinal);
         Check(liveCheck >= 0 && creation > liveCheck,
             "Every standalone segment checks the resolved live endpoints before creating the command");
         Check(undoSourceForVerdicts.Contains("return (forward || reverse) ? 1 : 0;"),
@@ -713,7 +713,7 @@ class DeletionRegression
             "The geometry case documents that it compares both ends and still not the curve");
 
         // The cache holds the verdict taken at resume; it does not hold where the junction stands now.
-        int positionCheck = missBody.IndexOf("PositionAllowsRebuild(em, rec.StartNode, rec.StartPos, NetConnectivityPolicy.EndpointTolerance", StringComparison.Ordinal);
+        int positionCheck = missBody.IndexOf("PositionAllowsRebuild(em, rec.StartNode, rec.StartPos, RecordedNodeDriftTolerance", StringComparison.Ordinal);
         int cacheRead = missBody.IndexOf("snap.Verdicts.TryGet(netIndex", StringComparison.Ordinal);
         Check(positionCheck >= 0 && cacheRead > positionCheck,
             "A resumed batch re-checks both junction positions before it reads the cached verdicts");
@@ -1108,7 +1108,7 @@ class DeletionRegression
               !accessRefreshBody.Contains("ConnectedNode"),
             "Restored buildings and vehicle spawns receive a separate update after street refresh");
         string preloadBody = MethodBody(toolSource, "protected override void OnGamePreload(", 1200);
-        Check(preloadBody.Contains("m_UndoRefreshDelayFrames = 0;") && preloadBody.Contains("m_UndoRefreshBuildingPositions.Clear()"),
+        Check(preloadBody.Contains("m_UndoRefreshDelayFrames = 0;") && preloadBody.Contains("m_UndoRefreshBuildingTargets.Clear()"),
             "OnGamePreload clears pending post-restore connection refresh state across save loads");
         string logPathBody = MethodBody(toolSource, "private static string[] GetLogCandidatePaths(", 1200);
         Check(logPathBody.Contains("MarqueeDelete.status.log") && MethodBody(toolSource, "internal static void AppendStatusLine(", 2000).Contains("MaxStatusLogBytes"),
@@ -1133,7 +1133,7 @@ class DeletionRegression
             "Step releases lazily acquired terrain/water readers in finally and handles atomic SubObjectUnit");
         string undoSysBody = MethodBody(undoSource, "public sealed class MarqueeDeleteUndoSystem", 2500);
         Check(undoSysBody.Contains("m_OrphanedCarrierQuery") &&
-              undoSysBody.Contains("m_PendingCarrierCleanupFrames") &&
+              undoSysBody.Contains("m_PendingCarrierCleanupFrames") && undoSysBody.Contains("ComponentType.ReadOnly<UndoRestoreCarrier>()") &&
               undoSysBody.Contains("CreationFlags.Permanent"),
             "MarqueeDeleteUndoSystem cleans up orphaned permanent CourseSplitSystem carriers");
         string fullTickUndoBody = MethodBody(toolSource, "public void TickUndo(", 3000);

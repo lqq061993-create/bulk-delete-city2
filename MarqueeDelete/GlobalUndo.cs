@@ -113,6 +113,13 @@ namespace MarqueeDelete
         public bool IsIncidentalBuildAdjustment;
     }
 
+    internal struct InPlaceNetExpectedState
+    {
+        public InPlaceNetRecord EntityState;
+        public InPlaceNetRecord MovedNodeState;
+        public Entity[] Neighbors;
+    }
+
     internal struct TempNetLineage
     {
         public Entity TempEntity;
@@ -148,6 +155,7 @@ namespace MarqueeDelete
         public readonly HashSet<Entity> CapturedDeletedOriginals = new HashSet<Entity>();
 
         public readonly Dictionary<Entity, InPlaceNetRecord> InPlaceNetPatches = new Dictionary<Entity, InPlaceNetRecord>();
+        public readonly Dictionary<Entity, InPlaceNetExpectedState> InPlaceNetExpected = new Dictionary<Entity, InPlaceNetExpectedState>();
         public readonly List<Entity> PreservedSplitRefreshTargets = new List<Entity>();
         public readonly Dictionary<Entity, ZoneBlockSnapshot> ZoneChanges = new Dictionary<Entity, ZoneBlockSnapshot>();
         internal readonly Dictionary<Entity, ZoneBlockSnapshot> PendingZoneChanges = new Dictionary<Entity, ZoneBlockSnapshot>();
@@ -1359,7 +1367,7 @@ namespace MarqueeDelete
 
                     if (HasNetMutatedInPlace(em, lin.TempEntity, in patch) && !tx.InPlaceNetPatches.ContainsKey(lin.TempEntity))
                     {
-                        tx.InPlaceNetPatches[lin.TempEntity] = patch;
+                        RecordInPlacePatch(em, tx, patch);
                     }
                 }
 
@@ -1421,7 +1429,7 @@ namespace MarqueeDelete
 
                     if (HasNetMutatedInPlace(em, lin.TempEntity, in patch) && !tx.InPlaceNetPatches.ContainsKey(lin.TempEntity))
                     {
-                        tx.InPlaceNetPatches[lin.TempEntity] = patch;
+                        RecordInPlacePatch(em, tx, patch);
                     }
                 }
 
@@ -1530,7 +1538,7 @@ namespace MarqueeDelete
 
                     if (!tx.InPlaceNetPatches.ContainsKey(lin.TempEntity))
                     {
-                        tx.InPlaceNetPatches[lin.TempEntity] = patch;
+                        RecordInPlacePatch(em, tx, patch);
                     }
                 }
             }
@@ -1803,11 +1811,73 @@ namespace MarqueeDelete
                         {
                             before.IsIncidentalBuildAdjustment = true;
                         }
-                        tx.InPlaceNetPatches[orig] = before;
+                        RecordInPlacePatch(em, tx, before);
                     }
                 }
                 tx.PendingModifiedInPlace.Clear();
             }
+        }
+
+        private static void RecordInPlacePatch(EntityManager em, GlobalUndoTransaction tx, in InPlaceNetRecord patch)
+        {
+            tx.InPlaceNetPatches[patch.Entity] = patch;
+            if (!TryBuildNetRecord(em, patch.Entity, out InPlaceNetRecord after)) return;
+
+            Entity node = patch.MoveNodeEntity != Entity.Null ? patch.MoveNodeEntity : after.IsNode ? patch.Entity : Entity.Null;
+            var expected = new InPlaceNetExpectedState { EntityState = after, Neighbors = ReadLiveNeighborEdges(em, node) };
+            if (patch.MoveNodeEntity != Entity.Null)
+                TryBuildNetRecord(em, patch.MoveNodeEntity, out expected.MovedNodeState);
+            tx.InPlaceNetExpected[patch.Entity] = expected;
+        }
+
+        private static Entity[] ReadLiveNeighborEdges(EntityManager em, Entity node)
+        {
+            if (!IsAlivePermanent(em, node) || !em.HasBuffer<ConnectedEdge>(node)) return null;
+            DynamicBuffer<ConnectedEdge> buffer = em.GetBuffer<ConnectedEdge>(node, isReadOnly: true);
+            var edges = new HashSet<Entity>();
+            for (int i = 0; i < buffer.Length; i++)
+            {
+                Entity edge = buffer[i].m_Edge;
+                if (IsAlivePermanent(em, edge)) edges.Add(edge);
+            }
+            return EntityOrder.Sorted(edges).ToArray();
+        }
+
+        private static bool MatchesRoadState(EntityManager em, Entity entity, in InPlaceNetRecord expected)
+        {
+            return IsAlivePermanent(em, entity) && em.HasComponent<PrefabRef>(entity) &&
+                   em.HasComponent<Edge>(entity) == expected.HasEdge &&
+                   em.HasComponent<NetNode>(entity) == expected.IsNode &&
+                   em.HasComponent<Curve>(entity) == expected.HasCurve &&
+                   HasSameOwner(em, expected, entity) &&
+                   !HasNetMutatedInPlace(em, entity, expected);
+        }
+
+        private static bool ValidateInPlacePatches(EntityManager em, GlobalUndoTransaction tx, bool beforeFirstWrite)
+        {
+            foreach (var entry in tx.InPlaceNetPatches)
+            {
+                InPlaceNetRecord patch = entry.Value;
+                if (!tx.InPlaceNetExpected.TryGetValue(entry.Key, out InPlaceNetExpectedState expected) ||
+                    !MatchesRoadState(em, entry.Key, expected.EntityState) ||
+                    (patch.MoveNodeEntity != Entity.Null &&
+                     !MatchesRoadState(em, patch.MoveNodeEntity, expected.MovedNodeState)))
+                    return false;
+
+                Entity node = patch.MoveNodeEntity != Entity.Null ? patch.MoveNodeEntity : patch.IsNode ? entry.Key : Entity.Null;
+                if (node == Entity.Null) continue;
+
+                Entity[] current = ReadLiveNeighborEdges(em, node);
+                if (current == null || expected.Neighbors == null)
+                {
+                    if (current != expected.Neighbors || patch.RequireSingleConnectedEdge) return false;
+                    continue;
+                }
+                var allowed = new HashSet<Entity>(expected.Neighbors);
+                if (!allowed.IsSupersetOf(current)) return false;
+                if (beforeFirstWrite && !allowed.SetEquals(current)) return false;
+            }
+            return true;
         }
 
         private static bool HasNetMutatedInPlace(EntityManager em, Entity entity, in InPlaceNetRecord before)
@@ -1859,8 +1929,10 @@ namespace MarqueeDelete
 
             if (before.HasCurve && em.HasComponent<Curve>(entity))
             {
-                Bezier4x3 liveCurve = em.GetComponentData<Curve>(entity).m_Bezier;
-                if (math.distancesq(liveCurve.a, before.Curve.a) > 1e-4f ||
+                Curve live = em.GetComponentData<Curve>(entity);
+                Bezier4x3 liveCurve = live.m_Bezier;
+                if (math.abs(live.m_Length - before.CurveLength) > 0.01f ||
+                    math.distancesq(liveCurve.a, before.Curve.a) > 1e-4f ||
                     math.distancesq(liveCurve.b, before.Curve.b) > 1e-4f ||
                     math.distancesq(liveCurve.c, before.Curve.c) > 1e-4f ||
                     math.distancesq(liveCurve.d, before.Curve.d) > 1e-4f)
@@ -2164,7 +2236,7 @@ namespace MarqueeDelete
             m_FinishedNotice = "UndoStopped";
 
             RetainUnselectedCategories();
-            ClearActiveReplayState(deletionUndo, clearHistory: false);
+            ClearActiveReplayState(deletionUndo, clearHistory: false, clearPendingRefresh: false);
             RefreshIdleNotice();
             return true;
         }
@@ -2225,6 +2297,16 @@ namespace MarqueeDelete
             }
 
             GlobalUndoExecutionPhase phase = m_ActivePhases[m_ActivePhaseIndex];
+            if ((m_ActivePhaseIndex == 0 || phase == GlobalUndoExecutionPhase.RestoringInPlaceNets) &&
+                !ValidateInPlacePatches(em, m_ActiveTx, beforeFirstWrite: m_ActivePhaseIndex == 0))
+            {
+                m_ActiveSkippedWork = m_ActiveTotalWork - m_ActiveCompletedWork;
+                MarqueeDeleteToolSystem.AppendStatusLine($"[State: undo-road-conflict, Step: {m_ActiveTx.StepId}, Phase: {phase}]");
+                FailActiveReplay(deletionUndo, "UndoRoadConflict");
+                completed = true;
+                return true;
+            }
+
             switch (phase)
             {
                 case GlobalUndoExecutionPhase.DeletingCreated:
@@ -2383,6 +2465,8 @@ namespace MarqueeDelete
                 : 0;
             m_FinishedNotice = string.IsNullOrEmpty(reason) ? "UndoError" : reason;
 
+            if (m_ActiveUsingDeletionUndo && deletionUndo != null && deletionUndo.HasActiveUndo)
+                deletionUndo.StopActiveUndo();
             RetainUnselectedCategories();
             ClearActiveReplayState(deletionUndo, clearHistory: false, clearPendingRefresh: false);
             RefreshIdleNotice();
