@@ -1071,10 +1071,16 @@ class DeletionRegression
         string phaseBody = MethodBody(toolSource, "private int DeletionPhase(", 500);
         Check(phaseBody.Contains("HasComponent<Edge>(item.Entity)) return 2;") && phaseBody.Contains("SelectionCategory.Area ? 3 : 1"),
             "Batched deletion removes buildings/assets (phase 1) before road edges (phase 2)");
-        string continueBody = MethodBody(toolSource, "public void ContinueInterruptedDeletion(", 1800);
+        string continueBody = MethodBody(toolSource, "public void ContinueInterruptedDeletion(", 3600);
         Check(continueBody.Contains("HasNewImportantBuilding(result, interrupted.Approved)"),
             "Immediate interrupted continue still guards against newly entered important buildings");
-        string submitConfirmBody = MethodBody(toolSource, "private void SubmitConfirmedDeletion(", 1500);
+        Check(continueBody.Contains("selectionUnderground: interrupted.Underground") &&
+              MethodBody(toolSource, "private void ExecuteDeletion(", 4400)
+                  .Contains("m_BatchedDeletionUnderground = selectionUnderground ?? m_Underground;") &&
+              CountOccurrences(MethodBody(toolSource, "private void SubmitDeletionBatch(", 8000),
+                  "filter, safety, m_BatchedDeletionUnderground") == 2,
+            "Continuing in the other view keeps the interrupted selection layer for every batch");
+        string submitConfirmBody = MethodBody(toolSource, "private void SubmitConfirmedDeletion(", 3400);
         Check(submitConfirmBody.Contains("bool hasNewImportant = HasNewImportantBuilding(current, reviewed);") &&
               submitConfirmBody.Contains("bool needsReview = planNeedsReview || hasNewImportant;"),
             "Confirm step enforces HasNewImportantBuilding even when SkipBatchRevalidation is active");
@@ -1263,6 +1269,7 @@ class DeletionRegression
     static string MethodBody(string source, string signature, int span = 1200)
     {
         if (string.IsNullOrEmpty(source)) return string.Empty;
+        source = source.Replace("\r\n", "\n");
         int at = source.IndexOf(signature, StringComparison.Ordinal);
         if (at < 0) return string.Empty;
         int end = Math.Min(source.Length, at + span);

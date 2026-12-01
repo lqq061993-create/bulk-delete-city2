@@ -1734,9 +1734,12 @@ namespace MarqueeDelete
             }
 
             Settings settings = Mod.Settings;
-            var current = SelectionCollector.Revalidate(World, EntityManager, reviewed, reviewed.Items,
-                settings.BuildFilterMask(), settings.BuildSafetyOptions(), m_Underground, reviewed.DeferredNodes);
             bool reviewing = reviewed == m_InterruptedReview;
+            bool selectionUnderground = reviewing && m_InterruptedDeletion != null
+                ? m_InterruptedDeletion.Underground
+                : m_Underground;
+            var current = SelectionCollector.Revalidate(World, EntityManager, reviewed, reviewed.Items,
+                settings.BuildFilterMask(), settings.BuildSafetyOptions(), selectionUnderground, reviewed.DeferredNodes);
             bool skipReview = forceSkipRevalidation || (settings != null && settings.SkipBatchRevalidation);
 
             int threshold = settings.LargeSelectionThreshold;
@@ -1772,10 +1775,10 @@ namespace MarqueeDelete
 
             if (reviewing && current.Plan.Submitted.Count > 0) m_InterruptedDeletion = null;
             SetPending(null);
-            ExecuteDeletion(current, skipReview);
+            ExecuteDeletion(current, skipReview, selectionUnderground);
         }
 
-        private void ExecuteDeletion(SelectionResult result, bool skipRevalidation = false)
+        private void ExecuteDeletion(SelectionResult result, bool skipRevalidation = false, bool? selectionUnderground = null)
         {
             if (HasActiveUndo) return;
 
@@ -1824,7 +1827,7 @@ namespace MarqueeDelete
                     .ToList();
                 m_DeferredDeletionNodes = Cascade.GetApprovedNodes(EntityManager, result.Plan);
                 m_BlockedDeletionNodes = null;
-                m_BatchedDeletionUnderground = m_Underground;
+                m_BatchedDeletionUnderground = selectionUnderground ?? m_Underground;
                 m_NextDeletionItem = 0;
                 m_BatchLength = ResolveBatchSize();
                 m_LastBatchCostMs = 0;
@@ -2055,9 +2058,9 @@ namespace MarqueeDelete
             {
                 batch = cleaningNodes
                     ? SelectionCollector.Revalidate(World, EntityManager, approved, Array.Empty<SelectedEntityItem>(),
-                        filter, safety, m_Underground, m_DeferredDeletionNodes.GetRange(nodeOffset, length))
+                        filter, safety, m_BatchedDeletionUnderground, m_DeferredDeletionNodes.GetRange(nodeOffset, length))
                     : SelectionCollector.Revalidate(World, EntityManager, approved,
-                        m_DeletionItems.GetRange(m_NextDeletionItem, length), filter, safety, m_Underground);
+                        m_DeletionItems.GetRange(m_NextDeletionItem, length), filter, safety, m_BatchedDeletionUnderground);
                 if (batch.EffectiveCount <= MaxBatchImpact || length == 1) break;
                 length /= 2;
             }
@@ -2338,7 +2341,7 @@ namespace MarqueeDelete
             m_InterruptedDeletion = null;
             m_InterruptedReview = null;
             SetPending(null);
-            ExecuteDeletion(result, skipRevalidation);
+            ExecuteDeletion(result, skipRevalidation, selectionUnderground: interrupted.Underground);
             PlayUiSound(selectEntity: true);
         }
 
