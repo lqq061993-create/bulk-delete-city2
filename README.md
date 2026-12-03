@@ -2,7 +2,7 @@
 
 ![Bulk Delete Cover](MarqueeDelete/Properties/Thumbnail.png)
 
-> **当前发布版本**：Mod **v2.7.4** ｜ **目标游戏构建**：Cities: Skylines II `1.7.0f1` 及 **Park Adventures DLC**（MVID `A60B64069C4247A2B6FEFC4CB2D36E3D`）
+> **当前发布版本**：Mod **v2.7.5** ｜ **目标游戏构建**：Cities: Skylines II `1.7.0f1` 及 **Park Adventures DLC**（MVID `A60B64069C4247A2B6FEFC4CB2D36E3D`）
 
 [1.7.0f1 兼容性更新说明](MarqueeDelete/docs/2026-12-03-1.7.0f1-update.md)
 
@@ -60,7 +60,7 @@
 
 ```
 MarqueeDelete/
-├── Mod.cs                          # 模组入口（v2.7.4），初始化兼容层、设置与本地化
+├── Mod.cs                          # 模组入口（v2.7.5），初始化兼容层、设置与本地化
 ├── Compatibility.cs                # 四组兼容边界校验（SearchAndPick / DeletionSubmit / UndoRebuild / UIAccess）
 ├── Settings.cs                     # Mod 设置项、快捷键绑定（含全局撤回 Ctrl+Z）与颜色持久化
 ├── Localization.cs                 # 多语言本地化字典注册

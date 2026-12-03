@@ -3,7 +3,7 @@
 ![Bulk Delete Cover](Properties/Thumbnail.png)
 
 `MarqueeDelete` 是《城市：天际线 II》（Cities: Skylines II）的批量拆除与独立全局撤回模组。  
-当前版本为 **v2.7.4**，兼容与符号校验基于游戏 **1.7.0f1** 及 **Park Adventures DLC**（MVID `A60B64069C4247A2B6FEFC4CB2D36E3D`）。
+当前版本为 **v2.7.5**，兼容与符号校验基于游戏 **1.7.0f1** 及 **Park Adventures DLC**（MVID `A60B64069C4247A2B6FEFC4CB2D36E3D`）。
 
 ---
 

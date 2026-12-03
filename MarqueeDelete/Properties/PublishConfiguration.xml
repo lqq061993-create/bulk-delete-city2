@@ -66,7 +66,7 @@
 	<Screenshot Value="Properties/Screenshots/06-global-undo-ingame.jpg" />
 	<Screenshot Value="Properties/Screenshots/07-settings-panel.jpg" />
 	<Tag Value="Code Mod" />
-  <ModVersion Value="2.7.4" />
+  <ModVersion Value="2.7.5" />
 	<GameVersion Value="1.7*" />
 	<ChangeLog>适配 Cities: Skylines II 1.7.0f1 新版本及 Park Adventures DLC：新增公园行政区（OverlayDistrict）硬保护，支持 1.7 围栏吸附框选与自定义颜色撤回、地表上下图层与替换模式撤回、建筑/摆件颜色变体恢复及碰撞体包围盒选区精度增强。</ChangeLog>
 </Publish>
