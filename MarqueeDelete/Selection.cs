@@ -664,12 +664,26 @@ namespace MarqueeDelete
             }
         }
 
+        private static bool IsProtectedArea(EntityManager em, Entity entity) =>
+            em.HasComponent<MapTile>(entity) ||
+            em.HasComponent<District>(entity) ||
+            em.HasComponent<OverlayDistrict>(entity);
+
+        private static bool IsFenceEntity(EntityManager em, Entity entity)
+        {
+            if (entity == Entity.Null || !em.Exists(entity) || !em.HasComponent<PrefabRef>(entity))
+            {
+                return false;
+            }
+            Entity prefab = em.GetComponentData<PrefabRef>(entity).m_Prefab;
+            return prefab != Entity.Null && em.Exists(prefab) && em.HasComponent<FenceData>(prefab);
+        }
+
         private static bool IsSafeAreaEntity(EntityManager em, Entity entity) =>
             (em.HasComponent<Game.Areas.Lot>(entity) ||
              em.HasComponent<Game.Areas.Surface>(entity) ||
              em.HasComponent<Space>(entity)) &&
-            !em.HasComponent<MapTile>(entity) &&
-            !em.HasComponent<District>(entity);
+            !IsProtectedArea(em, entity);
 
         internal static Entity ResolvePickRoot(EntityManager em, Entity picked) =>
             ResolvePickRoot(em, picked, SelectionFilterMask.None);
@@ -715,13 +729,13 @@ namespace MarqueeDelete
                 if (em.HasComponent<Owner>(curr))
                 {
                     Entity owner = em.GetComponentData<Owner>(curr).m_Owner;
-                    if (owner != Entity.Null && owner != curr && em.Exists(owner))
+                    if (owner != Entity.Null && owner != curr && em.Exists(owner) && !IsProtectedArea(em, owner))
                     {
                         curr = owner;
                         continue;
                     }
                 }
-                else if (!IsBuilding(em, curr) && em.HasComponent<Attached>(curr))
+                else if (!IsBuilding(em, curr) && !IsFenceEntity(em, curr) && em.HasComponent<Attached>(curr))
                 {
                     Entity parent = em.GetComponentData<Attached>(curr).m_Parent;
                     if (parent != Entity.Null && parent != curr && em.Exists(parent))
@@ -1097,7 +1111,7 @@ namespace MarqueeDelete
 
             foreach (var entity in result.Plan.Affected)
             {
-                if (em.HasComponent<MapTile>(entity) || em.HasComponent<District>(entity)
+                if (IsProtectedArea(em, entity)
                     || (result.Safety.ProtectOutsideConnections && IsOutsideConnection(em, entity))
                     || (result.Safety.ProtectUniqueBuildings && em.HasComponent<Game.Objects.UniqueObject>(entity)))
                     result.AffectsProtectedObject = true;
@@ -1234,6 +1248,8 @@ namespace MarqueeDelete
 
                 IsMapTile = em.HasComponent<MapTile>(entity),
                 IsDistrict = em.HasComponent<District>(entity),
+                IsOverlayDistrict = em.HasComponent<OverlayDistrict>(entity),
+                IsFence = isNetwork && IsFenceEntity(em, entity),
 
                 IsOutsideConnection = IsOutsideConnection(em, entity),
 
@@ -1635,7 +1651,7 @@ namespace MarqueeDelete
                 return true;
             }
 
-            if (em.HasComponent<MapTile>(item) || em.HasComponent<District>(item))
+            if (IsProtectedArea(em, item))
             {
                 return true;
             }
@@ -1670,7 +1686,8 @@ namespace MarqueeDelete
             }
 
             bool isBuilding = !isNetTree && IsBuilding(em, item);
-            if (!isBuilding && em.HasComponent<Attached>(item) && em.GetComponentData<Attached>(item).m_Parent != Entity.Null)
+            if (!isBuilding && !(isNetTree && IsFenceEntity(em, item)) &&
+                em.HasComponent<Attached>(item) && em.GetComponentData<Attached>(item).m_Parent != Entity.Null)
             {
                 return true;
             }
@@ -1752,6 +1769,15 @@ namespace MarqueeDelete
                                 centerPos += math.mul(t.m_Rotation, new float3(localCenter.x, 0f, localCenter.z));
                                 halfW = (localBounds.max.x - localBounds.min.x) * 0.5f;
                                 halfD = (localBounds.max.z - localBounds.min.z) * 0.5f;
+                            }
+                            if (em.HasComponent<CollisionVolumeData>(prefab))
+                            {
+                                float3 cvSize = em.GetComponentData<CollisionVolumeData>(prefab).m_Size;
+                                if (math.all(math.isfinite(cvSize)) && cvSize.x >= 0f && cvSize.z >= 0f)
+                                {
+                                    halfW = math.max(halfW, cvSize.x * 0.5f);
+                                    halfD = math.max(halfD, cvSize.z * 0.5f);
+                                }
                             }
                             float3 rx = math.mul(t.m_Rotation, new float3(halfW, 0f, 0f));
                             float3 rz = math.mul(t.m_Rotation, new float3(0f, 0f, halfD));
@@ -1962,7 +1988,9 @@ namespace MarqueeDelete
                     return;
                 }
 
-                if (m_EntityManager.HasComponent<MapTile>(area) || m_EntityManager.HasComponent<District>(area))
+                if (m_EntityManager.HasComponent<MapTile>(area) ||
+                    m_EntityManager.HasComponent<District>(area) ||
+                    m_EntityManager.HasComponent<OverlayDistrict>(area))
                 {
                     m_Seen.Add(area);
                     return;

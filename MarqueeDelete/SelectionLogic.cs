@@ -144,6 +144,8 @@ namespace MarqueeDelete
 
         public bool IsMapTile;
         public bool IsDistrict;
+        public bool IsOverlayDistrict;
+        public bool IsFence;
 
         public bool IsOutsideConnection;
         public bool IsUniqueObject;
@@ -336,7 +338,7 @@ namespace MarqueeDelete
                 return FilterSkipReason.InvalidOrInactive;
             }
 
-            if (s.IsMapTile || s.IsDistrict)
+            if (s.IsMapTile || s.IsDistrict || s.IsOverlayDistrict)
             {
                 return FilterSkipReason.UnsafeAreaType;
             }
@@ -372,7 +374,7 @@ namespace MarqueeDelete
                 return FilterSkipReason.HasOwnerChild;
             }
 
-            if (s.HasAttachedParent && !s.IsBuilding)
+            if (s.HasAttachedParent && !s.IsBuilding && !s.IsFence)
             {
                 return FilterSkipReason.AttachedChild;
             }

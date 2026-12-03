@@ -10,6 +10,7 @@ using Game.Creatures;
 using Game.Net;
 using Game.Objects;
 using Game.Prefabs;
+using Game.Rendering;
 using Game.Simulation;
 using Game.Tools;
 using Game.Vehicles;
@@ -197,6 +198,8 @@ namespace MarqueeDelete
             public float2 EdgeElevation;
             public bool HasUpgraded;
             public CompositionFlags UpgradedFlags;
+            public bool HasCustomColor;
+            public ColorSet CustomColor;
             public int Seed;
             /// <summary>Edges meeting the recorded start node when the segment was captured (-1 unknown).</summary>
             public int StartLinks;
@@ -227,6 +230,9 @@ namespace MarqueeDelete
         {
             public Entity Prefab;
             public Game.Areas.Node[] Nodes;
+            public bool HasSurfaceLayer;
+            public SurfaceLayer SurfaceLayer;
+            public Entity LiveOwner;
             public int Seed;
         }
 
@@ -260,6 +266,8 @@ namespace MarqueeDelete
             public bool HasOwnerSubBuffer;
             public Entity OriginalRoadEdge;
             public int Seed;
+            public bool HasColorVariation;
+            public byte ColorVariationNumber;
             public int PrefabSubNetCount;
             public List<UndoUpgradeRecord> Upgrades;
             public List<UndoAreaRecord> SubAreas;
@@ -280,6 +288,8 @@ namespace MarqueeDelete
             public bool IsTree;
             public TreeState TreeState;
             public byte TreeGrowth;
+            public bool HasColorVariation;
+            public byte ColorVariationNumber;
             public Entity AttachedParent;
             public UndoAttachedRef AttachedInfo;
             public int Seed;
@@ -914,12 +924,24 @@ namespace MarqueeDelete
 
             if (em.HasComponent<Area>(entity))
             {
-                if (em.HasComponent<MapTile>(entity) || em.HasComponent<District>(entity) || em.HasComponent<Owner>(entity))
+                if (em.HasComponent<MapTile>(entity) || em.HasComponent<District>(entity) || em.HasComponent<OverlayDistrict>(entity))
                 {
                     return false;
                 }
 
-                if (TryCaptureAreaRecord(em, entity, out UndoAreaRecord areaRec))
+                Entity liveOwner = Entity.Null;
+                if (em.HasComponent<Owner>(entity))
+                {
+                    Entity areaOwner = em.GetComponentData<Owner>(entity).m_Owner;
+                    if (areaOwner == Entity.Null || !em.Exists(areaOwner) || em.HasComponent<Deleted>(areaOwner) ||
+                        (plan != null && (plan.Submitted.Contains(areaOwner) || (plan.Roots != null && plan.Roots.Contains(areaOwner)))))
+                    {
+                        return false;
+                    }
+                    liveOwner = areaOwner;
+                }
+
+                if (TryCaptureAreaRecord(em, entity, out UndoAreaRecord areaRec, liveOwner))
                 {
                     weightCursor++;
                     record = new FrozenRootRecord { Kind = UndoOperationKind.Area, Area = areaRec, Weight = 1 };
@@ -2824,6 +2846,9 @@ namespace MarqueeDelete
                 ResolveSubNetParentMeshes(em, expectedOwner, prefab, startNode.m_Position, endNode.m_Position, ref startParentMesh, ref endParentMesh);
             }
 
+            bool hasCustomColor = em.HasComponent<NetCustomColorVariation>(entity);
+            ColorSet customColor = hasCustomColor ? em.GetComponentData<NetCustomColorVariation>(entity).m_ColorSet : default;
+
             rec = new UndoNetRecord
             {
                 Prefab = prefab,
@@ -2840,6 +2865,8 @@ namespace MarqueeDelete
                 EdgeElevation = edgeElev,
                 HasUpgraded = hasUpgraded,
                 UpgradedFlags = upgFlags,
+                HasCustomColor = hasCustomColor,
+                CustomColor = customColor,
                 Seed = ReadSeed(em, entity, prefab),
                 StartLinks = ReadLinkCount(em, edge.m_Start),
                 EndLinks = ReadLinkCount(em, edge.m_End),
@@ -3047,7 +3074,7 @@ namespace MarqueeDelete
                 $"NetPositionRejected: {m_NetPositionRejected}, NetVerdictMiss: {m_NetVerdictMisses}{driftSuffix}]");
         }
 
-        private static bool TryCaptureAreaRecord(EntityManager em, Entity entity, out UndoAreaRecord rec)
+        private static bool TryCaptureAreaRecord(EntityManager em, Entity entity, out UndoAreaRecord rec, Entity liveOwner = default)
         {
             rec = default;
             if (!em.HasComponent<PrefabRef>(entity) || !em.HasBuffer<Game.Areas.Node>(entity))
@@ -3078,10 +3105,16 @@ namespace MarqueeDelete
                 nodes[i] = n;
             }
 
+            bool hasSurfaceLayer = em.HasComponent<SurfaceLayerData>(entity);
+            SurfaceLayer surfaceLayer = hasSurfaceLayer ? em.GetComponentData<SurfaceLayerData>(entity).m_Layer : SurfaceLayer.None;
+
             rec = new UndoAreaRecord
             {
                 Prefab = prefab,
                 Nodes = nodes,
+                HasSurfaceLayer = hasSurfaceLayer,
+                SurfaceLayer = surfaceLayer,
+                LiveOwner = liveOwner,
                 Seed = ReadSeed(em, entity, prefab),
             };
             return true;
@@ -3151,6 +3184,9 @@ namespace MarqueeDelete
                                      em.HasBuffer<Game.Areas.SubArea>(entity) ||
                                      em.HasBuffer<Game.Objects.SubObject>(entity);
 
+            bool hasColorVar = em.HasComponent<MeshColorVariation>(entity);
+            byte colorVarNum = hasColorVar ? em.GetComponentData<MeshColorVariation>(entity).m_Number : (byte)0;
+
             rec = new UndoBuildingRecord
             {
                 Prefab = prefab,
@@ -3166,6 +3202,8 @@ namespace MarqueeDelete
                     ? em.GetComponentData<Building>(entity).m_RoadEdge
                     : Entity.Null,
                 Seed = ReadSeed(em, entity, prefab),
+                HasColorVariation = hasColorVar,
+                ColorVariationNumber = colorVarNum,
                 PrefabSubNetCount = prefabSubNetCount,
                 Upgrades = upgrades,
                 SubAreas = subAreas,
@@ -3404,7 +3442,7 @@ namespace MarqueeDelete
 
                 Entity area = buf[i].m_Area;
                 if (area == Entity.Null || !em.Exists(area) || em.HasComponent<Deleted>(area) ||
-                    em.HasComponent<MapTile>(area) || em.HasComponent<District>(area))
+                    em.HasComponent<MapTile>(area) || em.HasComponent<District>(area) || em.HasComponent<OverlayDistrict>(area))
                 {
                     continue;
                 }
@@ -3537,6 +3575,8 @@ namespace MarqueeDelete
 
             bool isTree = em.HasComponent<Tree>(entity);
             Tree tree = isTree ? em.GetComponentData<Tree>(entity) : default;
+            bool hasColorVar = em.HasComponent<MeshColorVariation>(entity);
+            byte colorVarNum = hasColorVar ? em.GetComponentData<MeshColorVariation>(entity).m_Number : (byte)0;
             Entity attachedParent = em.HasComponent<Attached>(entity)
                 ? em.GetComponentData<Attached>(entity).m_Parent
                 : Entity.Null;
@@ -3554,6 +3594,8 @@ namespace MarqueeDelete
                 IsTree = isTree,
                 TreeState = isTree ? tree.m_State : 0,
                 TreeGrowth = isTree ? tree.m_Growth : (byte)0,
+                HasColorVariation = hasColorVar,
+                ColorVariationNumber = colorVarNum,
                 AttachedParent = attachedParent,
                 AttachedInfo = CaptureAttachedRef(em, attachedParent),
                 Seed = ReadSeed(em, entity, prefab),
@@ -3765,6 +3807,10 @@ namespace MarqueeDelete
             if (rec.HasUpgraded)
             {
                 ecb.AddComponent(carrier, new Upgraded { m_Flags = rec.UpgradedFlags });
+            }
+            if (rec.HasCustomColor)
+            {
+                ecb.AddComponent(carrier, new NetCustomColorVariation { m_ColorSet = rec.CustomColor });
             }
             ecb.AddComponent<Updated>(carrier);
             ecb.AddComponent<Deleted>(carrier);
@@ -4160,6 +4206,7 @@ namespace MarqueeDelete
             ecb.AddComponent(carrier, ownerDef);
             ecb.AddComponent(carrier, course);
             if (rec.HasUpgraded) ecb.AddComponent(carrier, new Upgraded { m_Flags = rec.UpgradedFlags });
+            if (rec.HasCustomColor) ecb.AddComponent(carrier, new NetCustomColorVariation { m_ColorSet = rec.CustomColor });
             ecb.AddComponent<Updated>(carrier);
             ecb.AddComponent<Deleted>(carrier);
             return true;
@@ -4185,6 +4232,10 @@ namespace MarqueeDelete
                 m_RandomSeed = rec.Seed,
             });
             ecb.AddComponent(carrier, ownerDef);
+            if (rec.HasSurfaceLayer)
+            {
+                ecb.AddComponent(carrier, new SurfaceLayerData(rec.SurfaceLayer));
+            }
             DynamicBuffer<Game.Areas.Node> nodes = ecb.AddBuffer<Game.Areas.Node>(carrier);
             for (int i = 0; i < rec.Nodes.Length; i++)
             {
@@ -4741,17 +4792,23 @@ namespace MarqueeDelete
                 return;
             }
 
+            Entity effectiveOwner = hasOwner ? ownerEntity : Entity.Null;
+            if (!hasOwner && rec.LiveOwner != Entity.Null && em.Exists(rec.LiveOwner) && !em.HasComponent<Deleted>(rec.LiveOwner))
+            {
+                effectiveOwner = rec.LiveOwner;
+            }
+
             Entity carrier = CreateUndoCarrier(ecb);
             ecb.AddComponent(carrier, new CreationDefinition
             {
                 m_Prefab = rec.Prefab,
-                m_Owner = hasOwner ? ownerEntity : Entity.Null,
+                m_Owner = effectiveOwner,
                 m_Flags = CreationFlags.Permanent,
                 m_RandomSeed = rec.Seed,
             });
-            if (hasOwner)
+            if (rec.HasSurfaceLayer)
             {
-                
+                ecb.AddComponent(carrier, new SurfaceLayerData(rec.SurfaceLayer));
             }
             DynamicBuffer<Game.Areas.Node> nodes = ecb.AddBuffer<Game.Areas.Node>(carrier);
             for (int i = 0; i < rec.Nodes.Length; i++)
@@ -4801,6 +4858,7 @@ namespace MarqueeDelete
                 m_ParentMesh = -1,
                 m_Probability = 100,
                 m_PrefabSubIndex = -1,
+                m_ColorVariationNumber = rec.HasColorVariation ? rec.ColorVariationNumber : (byte)0,
             });
             ecb.AddComponent<Updated>(carrier);
             ecb.AddComponent<Deleted>(carrier);
@@ -4904,6 +4962,7 @@ namespace MarqueeDelete
                 m_ParentMesh = -1,
                 m_Probability = 100,
                 m_PrefabSubIndex = -1,
+                m_ColorVariationNumber = rec.HasColorVariation ? rec.ColorVariationNumber : (byte)0,
             });
             ecb.AddComponent<Updated>(carrier);
             ecb.AddComponent<Deleted>(carrier);

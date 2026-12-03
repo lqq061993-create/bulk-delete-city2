@@ -3,7 +3,7 @@
 ![Bulk Delete Cover](Properties/Thumbnail.png)
 
 `MarqueeDelete` 是《城市：天际线 II》（Cities: Skylines II）的批量拆除与独立全局撤回模组。  
-当前版本为 **v2.7.4**（GitHub Release **1.1**），兼容与符号校验基于游戏 **1.6.4f1**（MVID `46198354D4F94D23BF327E3C085D8B92`）。
+当前版本为 **v2.7.4**，兼容与符号校验基于游戏 **1.7.0f1** 及 **Park Adventures DLC**（MVID `A60B64069C4247A2B6FEFC4CB2D36E3D`）。
 
 ---
 
@@ -91,10 +91,10 @@ dotnet restore .\tests\DeletionRegression.csproj
 
 新游戏补丁可先用 `verify_cecil.ps1 -GameInstallDir $game -Probe` 报告游戏版本、MVID 和符号解析结果。该模式保留原有 `verification.json`。
 
-当前源码验证基线（游戏 1.6.4f1）：
-- `verify_cecil.ps1`：1,325 个成员引用 / 390 个类型引用 / 0 未解析
-- `MarqueeDelete.Tests`：3,327 passed, 0 failed
+当前源码验证基线（游戏 1.7.0f1）：
+- `verify_cecil.ps1`：1,332 个成员引用 / 398 个类型引用 / 0 未解析
+- `MarqueeDelete.Tests`：3,331 passed, 0 failed
 - `DeletionRegression`：290 passed
-- `UndoHarness`：47 scenarios, 386 checks passed
+- `UndoHarness`：48 scenarios, 392 checks passed
 
 更多使用细节参见 [使用说明](使用说明.md) 与 [版本策略](VERSIONING.md)。

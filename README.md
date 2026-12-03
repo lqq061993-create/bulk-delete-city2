@@ -2,7 +2,7 @@
 
 ![Bulk Delete Cover](MarqueeDelete/Properties/Thumbnail.png)
 
-> **当前发布版本**：Mod **v2.7.4**（GitHub Release **1.1**）｜ **目标游戏构建**：Cities: Skylines II `1.6.4f1`（MVID `46198354D4F94D23BF327E3C085D8B92`）
+> **当前发布版本**：Mod **v2.7.4** ｜ **目标游戏构建**：Cities: Skylines II `1.7.0f1` 及 **Park Adventures DLC**（MVID `A60B64069C4247A2B6FEFC4CB2D36E3D`）
 
 [1.7.0f1 兼容性更新说明](MarqueeDelete/docs/2026-12-03-1.7.0f1-update.md)
 
@@ -90,9 +90,9 @@ MarqueeDelete/
 │
 └── 【测试与校验工具链 (tests/)】
     ├── verify_cecil.ps1            # 基于 Mono.Cecil 的 Game.dll 构建与全符号解析校验
-    ├── MarqueeDelete.Tests.cs      # 纯逻辑单元测试（3,327 项）
-    ├── DeletionRegression.cs       # 拆除与过滤回归测试（285 项）
-    └── harness/Program.cs          # 模拟 CS2 ECS 环境的 UndoHarness（47 个完整场景 / 386 项断言）
+    ├── MarqueeDelete.Tests.cs      # 纯逻辑单元测试（3,331 项）
+    ├── DeletionRegression.cs       # 拆除与过滤回归测试（290 项）
+    └── harness/Program.cs          # 模拟 CS2 ECS 环境的 UndoHarness（48 个完整场景 / 392 项断言）
 ```
 
 ### 核心数据流与生命周期

@@ -64,7 +64,9 @@ namespace Game.Vehicles { public struct Vehicle {} public struct OwnedVehicle { 
 namespace Game.Buildings { public struct Signature {} }
 namespace Game.Objects { public struct UniqueObject {} public struct UnderConstruction {} }
 namespace Game.Prefabs { public struct PrefabRef { public Entity m_Prefab; } }
-namespace Game.Net { public struct EdgeGeometry {} public struct SubReplacement {} }
+namespace Game.Net { public struct EdgeGeometry {} public struct SubReplacement {} public struct NetCustomColorVariation {} }
+namespace Game.Areas { public struct SurfaceLayerData {} }
+namespace Game.Rendering { public struct MeshColorVariation {} }
 namespace Game.Common { public struct BatchesUpdated {} }
 namespace Game.Tools { public class ApplyObjectsSystem {} public class ApplyNetSystem {} public class ApplyAreasSystem {} public class ApplyZonesSystem {} public class ApplyBrushesSystem {} public struct Brush {} public struct Temp {} }
 namespace Game.Zones { public struct Block {} public struct Cell {} }
@@ -1243,8 +1245,9 @@ class DeletionRegression
         string areaIterBody = MethodBody(selectionSource, "private struct AreaTreeIterator", 4500);
         Check(!areaIterBody.Contains("if (m_EntityManager.HasComponent<Owner>(area))") &&
               areaIterBody.Contains("HasComponent<MapTile>(area)") &&
-              areaIterBody.Contains("HasComponent<District>(area)"),
-            "AreaTreeIterator delegates Owner evaluation to SelectionClassifier while keeping MapTile/District guard");
+              areaIterBody.Contains("HasComponent<District>(area)") &&
+              areaIterBody.Contains("HasComponent<OverlayDistrict>(area)"),
+            "AreaTreeIterator delegates Owner evaluation to SelectionClassifier while keeping MapTile/District/OverlayDistrict guard");
 
         string addSingleBody = MethodBody(selectionSource, "internal static SelectionResult AddSingleEntity(", 1000);
         Check(addSingleBody.Contains("ResolvePickRoot(em, pickedEntity, mask)") &&

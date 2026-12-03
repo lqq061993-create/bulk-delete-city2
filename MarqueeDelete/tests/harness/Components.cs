@@ -92,6 +92,7 @@ namespace Game.Net
     public struct Road : IComponentData { }
     public struct Lane : IComponentData { public Entity m_StartNode; public Entity m_MiddleNode; public Entity m_EndNode; }
     public struct OutsideConnection : IComponentData { }
+    public struct NetCustomColorVariation : IComponentData { public Game.Rendering.ColorSet m_ColorSet; }
     public struct SubReplacement : IBufferElementData, IEquatable<SubReplacement>
     {
         public Entity m_Prefab;
@@ -434,12 +435,55 @@ namespace Game.Simulation
 
 namespace Game.Areas
 {
+    public enum SurfaceLayer : byte { None = 0, Below = 1, Above = 2, Count = 3 }
+    public struct SurfaceLayerData : IComponentData
+    {
+        public SurfaceLayer m_Layer;
+        public SurfaceLayerData(SurfaceLayer layer) { m_Layer = layer; }
+    }
     public struct Node : IBufferElementData { public float3 m_Position; public float m_Elevation; }
     public struct SubArea : IBufferElementData { public Entity m_Area; }
     public struct Area : IComponentData { }
     public struct District : IComponentData { public uint m_OptionMask; }
+    public struct OverlayDistrict : IComponentData { public uint m_OptionMask; }
     public struct MapTile : IComponentData { }
     public struct Surface : IComponentData { }
+}
+
+namespace UnityEngine
+{
+    public struct Color : IEquatable<Color>
+    {
+        public float r, g, b, a;
+        public Color(float r, float g, float b, float a = 1f) { this.r = r; this.g = g; this.b = b; this.a = a; }
+        public bool Equals(Color other) => r == other.r && g == other.g && b == other.b && a == other.a;
+        public override bool Equals(object obj) => obj is Color other && Equals(other);
+        public override int GetHashCode() => unchecked((((r.GetHashCode() * 397) ^ g.GetHashCode()) * 397 ^ b.GetHashCode()) * 397 ^ a.GetHashCode());
+        public static bool operator ==(Color lhs, Color rhs) => lhs.Equals(rhs);
+        public static bool operator !=(Color lhs, Color rhs) => !lhs.Equals(rhs);
+    }
+}
+
+namespace Game.Rendering
+{
+    public struct ColorSet : IEquatable<ColorSet>
+    {
+        public UnityEngine.Color m_Channel0;
+        public UnityEngine.Color m_Channel1;
+        public UnityEngine.Color m_Channel2;
+        public bool Equals(ColorSet other) =>
+            m_Channel0.Equals(other.m_Channel0) && m_Channel1.Equals(other.m_Channel1) && m_Channel2.Equals(other.m_Channel2);
+        public override bool Equals(object obj) => obj is ColorSet other && Equals(other);
+        public override int GetHashCode() => unchecked((m_Channel0.GetHashCode() * 397) ^ (m_Channel1.GetHashCode() * 17) ^ m_Channel2.GetHashCode());
+        public static bool operator ==(ColorSet a, ColorSet b) => a.Equals(b);
+        public static bool operator !=(ColorSet a, ColorSet b) => !a.Equals(b);
+    }
+
+    public struct MeshColorVariation : IComponentData
+    {
+        public byte m_Number;
+        public MeshColorVariation(byte number) { m_Number = number; }
+    }
 }
 
 namespace Game.Buildings
@@ -480,7 +524,7 @@ namespace Game.Tools
         None = 0, Permanent = 1, Select = 2, Delete = 4, Attach = 8, Upgrade = 16, Relocate = 32,
         Invert = 64, Align = 128, Hidden = 256, Parent = 512, Dragging = 1024, Recreate = 2048,
         Optional = 4096, Lowered = 8192, Native = 16384, Construction = 32768, SubElevation = 65536,
-        Duplicate = 131072, Repair = 262144, Stamping = 524288,
+        Duplicate = 131072, Repair = 262144, Stamping = 524288, Replace = 1048576,
     }
 
     [Flags] public enum CoursePosFlags : uint
@@ -538,6 +582,7 @@ namespace Game.Tools
         public int m_GroupIndex;
         public int m_Probability;
         public int m_PrefabSubIndex;
+        public byte m_ColorVariationNumber;
     }
 
     [Flags]

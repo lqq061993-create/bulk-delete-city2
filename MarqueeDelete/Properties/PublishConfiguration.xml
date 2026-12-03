@@ -28,7 +28,7 @@
 - **独立全局撤回与分步恢复**：支持 **`Ctrl+Z` 一键撤回上一步**，覆盖批量删除、新建建造、推土机单删、道路/建筑升级替换、分区涂刷与地形改造；道路撤回尽量原地复原以减少相邻路网重连，建筑支持一键原子重建。
   - *撤回边界说明*：撤回仅尽力恢复几何与基础属性，**不还原住户、就业、经济等模拟状态**，车辆与市民不支持撤回。重要操作请以读档为准。
 - **高亮配色自定义**：提供 18 项选区与高亮颜色、3 项透明度调节及 4 套一键预设（含色盲友好模式）。
-- **适配与反馈**：基于 Cities: Skylines II `1.6.4f1` 构建并测试（1.6.x 其他版本将以兼容模式加载）。反馈问题请附上 `MarqueeDelete.status.log` 与 `Player.log`。
+- **适配与反馈**：基于 Cities: Skylines II `1.7.0f1` 与 **Park Adventures DLC** 构建并实机验证（1.7.x 其他版本将以兼容模式加载）。反馈问题请附上 `MarqueeDelete.status.log` 与 `Player.log`。
 
 ---
 
@@ -56,7 +56,7 @@
 - **Standalone Global Undo (`Ctrl+Z`) &amp; Selective Restore**: Undo your previous bulk delete, build, bulldoze, road/building upgrade or replacement, zone painting, or terrain edit. Adjacent roads are restored in-place where possible, and buildings rebuild atomically.
   - *Scope note*: Undo restores geometry and basic properties only — households, jobs, economy, vehicles, and citizens are not restored. Always keep manual saves for critical rollbacks.
 - **Visual Customization**: 18 highlight colors, 3 opacity sliders, and 4 built-in presets (including Colorblind Safe).
-- **Compatibility**: Built and tested on Cities: Skylines II `1.6.4f1` (other `1.6.x` builds load in compatibility mode). Please attach `MarqueeDelete.status.log` and `Player.log` when reporting bugs.</LongDescription>
+- **Compatibility**: Built and verified on Cities: Skylines II `1.7.0f1` &amp; **Park Adventures DLC** (other `1.7.x` builds load in compatibility mode). Please attach `MarqueeDelete.status.log` and `Player.log` when reporting bugs.</LongDescription>
 	<Thumbnail Value="Properties/Thumbnail.png" />
 	<Screenshot Value="Properties/Screenshots/01-architecture-overview.jpg" />
 	<Screenshot Value="Properties/Screenshots/02-freehand-selection.jpg" />
@@ -67,6 +67,6 @@
 	<Screenshot Value="Properties/Screenshots/07-settings-panel.jpg" />
 	<Tag Value="Code Mod" />
   <ModVersion Value="2.7.4" />
-	<GameVersion Value="1.6*" />
-	<ChangeLog>优化大片撤回与路网冲突拦截，修复建筑恢复地形对齐及车辆访问连接</ChangeLog>
+	<GameVersion Value="1.7*" />
+	<ChangeLog>适配 Cities: Skylines II 1.7.0f1 新版本及 Park Adventures DLC：新增公园行政区（OverlayDistrict）硬保护，支持 1.7 围栏吸附框选与自定义颜色撤回、地表上下图层与替换模式撤回、建筑/摆件颜色变体恢复及碰撞体包围盒选区精度增强。</ChangeLog>
 </Publish>

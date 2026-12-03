@@ -10,6 +10,7 @@ using Game.Creatures;
 using Game.Net;
 using Game.Objects;
 using Game.Prefabs;
+using Game.Rendering;
 using Game.Simulation;
 using Game.Tools;
 using Game.Vehicles;
@@ -84,6 +85,8 @@ namespace MarqueeDelete
         public Entity OwnerEntity;
         public bool HasUpgraded;
         public CompositionFlags UpgradedFlags;
+        public bool HasCustomColor;
+        public ColorSet CustomColor;
         public bool HasElevation;
         public float2 Elevation;
         public bool HasCurve;
@@ -972,6 +975,7 @@ namespace MarqueeDelete
 
                     if (em.HasComponent<Vehicle>(orig) || em.HasComponent<Creature>(orig) ||
                         em.HasComponent<MapTile>(orig) || em.HasComponent<District>(orig) ||
+                        em.HasComponent<OverlayDistrict>(orig) ||
                         em.HasComponent<Lane>(orig))
                     {
                         continue;
@@ -1151,6 +1155,8 @@ namespace MarqueeDelete
                 OwnerEntity = ownerEnt,
                 HasUpgraded = em.HasComponent<Upgraded>(orig),
                 UpgradedFlags = em.HasComponent<Upgraded>(orig) ? em.GetComponentData<Upgraded>(orig).m_Flags : default,
+                HasCustomColor = em.HasComponent<NetCustomColorVariation>(orig),
+                CustomColor = em.HasComponent<NetCustomColorVariation>(orig) ? em.GetComponentData<NetCustomColorVariation>(orig).m_ColorSet : default,
                 HasElevation = em.HasComponent<NetElevation>(orig),
                 Elevation = em.HasComponent<NetElevation>(orig) ? em.GetComponentData<NetElevation>(orig).m_Elevation : default,
                 HasCurve = em.HasComponent<Curve>(orig),
@@ -1259,6 +1265,13 @@ namespace MarqueeDelete
                 {
                     return true;
                 }
+            }
+
+            bool liveHasCustomColor = em.HasComponent<NetCustomColorVariation>(entity);
+            if (liveHasCustomColor != before.HasCustomColor ||
+                (liveHasCustomColor && em.GetComponentData<NetCustomColorVariation>(entity).m_ColorSet != before.CustomColor))
+            {
+                return true;
             }
 
             bool liveHasSubRep = em.HasBuffer<SubReplacement>(entity);
@@ -1904,6 +1917,13 @@ namespace MarqueeDelete
                 }
             }
 
+            bool liveHasCustomColor = em.HasComponent<NetCustomColorVariation>(entity);
+            if (liveHasCustomColor != before.HasCustomColor ||
+                (liveHasCustomColor && em.GetComponentData<NetCustomColorVariation>(entity).m_ColorSet != before.CustomColor))
+            {
+                return true;
+            }
+
             bool liveHasElev = em.HasComponent<NetElevation>(entity);
             if (liveHasElev != before.HasElevation)
             {
@@ -2020,6 +2040,7 @@ namespace MarqueeDelete
                 // and protected map tiles/districts.
                 if (em.HasComponent<Vehicle>(e) || em.HasComponent<Creature>(e) || em.HasComponent<Moving>(e) ||
                     em.HasComponent<Lane>(e) || em.HasComponent<MapTile>(e) || em.HasComponent<District>(e) ||
+                    em.HasComponent<OverlayDistrict>(e) ||
                     em.HasComponent<Block>(e) || em.HasComponent<Game.Tools.Brush>(e))
                 {
                     continue;
@@ -2489,6 +2510,7 @@ namespace MarqueeDelete
         {
             return em.HasComponent<MapTile>(entity) ||
                    em.HasComponent<District>(entity) ||
+                   em.HasComponent<OverlayDistrict>(entity) ||
                    em.HasComponent<Game.Objects.OutsideConnection>(entity) ||
                    em.HasComponent<Game.Net.OutsideConnection>(entity) ||
                    em.HasComponent<Game.Objects.ElectricityOutsideConnection>(entity) ||
@@ -2745,6 +2767,22 @@ namespace MarqueeDelete
                 else if (em.HasComponent<Upgraded>(e))
                 {
                     ecb.RemoveComponent<Upgraded>(e);
+                }
+
+                if (rec.HasCustomColor)
+                {
+                    if (em.HasComponent<NetCustomColorVariation>(e))
+                    {
+                        ecb.SetComponent(e, new NetCustomColorVariation { m_ColorSet = rec.CustomColor });
+                    }
+                    else
+                    {
+                        ecb.AddComponent(e, new NetCustomColorVariation { m_ColorSet = rec.CustomColor });
+                    }
+                }
+                else if (em.HasComponent<NetCustomColorVariation>(e))
+                {
+                    ecb.RemoveComponent<NetCustomColorVariation>(e);
                 }
 
                 if (rec.HasElevation)

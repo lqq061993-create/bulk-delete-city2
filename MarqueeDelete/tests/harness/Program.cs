@@ -90,9 +90,10 @@ internal static class HarnessProgram
         Run("scenario 46 (a road conflict is checked before deleting the new branch)", () => ScenarioGlobalUndoReplaceAdjacentInPlace(conflict: true));
 
         Run("scenario 47 (shared road access nodes and fixed anchors keep coherent heights)", ScenarioSharedTerrainAdjustedEndpoints);
+        Run("scenario 48 (1.7.0f1 Park District guard, fence custom color, surface layer & owner, object color variation)", Scenario170FidelityAndGuards);
 
         Console.WriteLine(s_Failures == 0
-            ? "Undo harness: 47 scenarios, " + s_Checks + " checks passed"
+            ? "Undo harness: 48 scenarios, " + s_Checks + " checks passed"
             : "Undo harness: " + s_Failures + " of " + s_Checks + " checks failed");
         return s_Failures == 0 ? 0 : 1;
     }
@@ -3755,6 +3756,117 @@ internal static class HarnessProgram
             courses[1].m_StartPosition.m_Position.Equals(courses[1].m_Curve.a) &&
             courses[0].m_EndPosition.m_Position.Equals(courses[1].m_StartPosition.m_Position),
             "scenario 47: the shared ground node uses sampled terrain plus one averaged local offset on both segments");
+    }
+
+    // 48. 1.7.0f1 fidelity: OverlayDistrict is never captured, fence NetCustomColorVariation is restored,
+    //     surface SurfaceLayerData and surviving lot Owner are restored, and object MeshColorVariation is restored.
+    private static void Scenario170FidelityAndGuards()
+    {
+        var em = new EntityManager();
+        Entity fencePrefab = MakeNetPrefab(em, 7900);
+        Entity surfacePrefab = MakeAreaPrefab(em, 7901);
+        Entity propPrefab = MakeObjectPrefab(em, 7902);
+        Entity buildingPrefab = MakeObjectPrefab(em, 7903);
+
+        // Surviving lot owner building (NOT deleted)
+        Entity lotHost = em.Make(7910);
+        em.AddComponentData(lotHost, new Game.Prefabs.PrefabRef { m_Prefab = buildingPrefab });
+        em.AddComponentData(lotHost, new Game.Buildings.Building());
+        em.AddComponentData(lotHost, new Game.Objects.Transform { m_Position = new float3(0f, 0f, 0f), m_Rotation = quaternion.identity });
+
+        // Park district (OverlayDistrict) must be ignored by capture
+        Entity parkDistrict = em.Make(7911);
+        em.AddComponentData(parkDistrict, new Game.Prefabs.PrefabRef { m_Prefab = surfacePrefab });
+        em.AddComponentData(parkDistrict, new Game.Areas.Area());
+        em.AddComponentData(parkDistrict, new Game.Areas.OverlayDistrict());
+        em.Buffer(parkDistrict,
+            new Game.Areas.Node { m_Position = new float3(0f, 0f, 0f) },
+            new Game.Areas.Node { m_Position = new float3(10f, 0f, 0f) },
+            new Game.Areas.Node { m_Position = new float3(0f, 0f, 10f) });
+
+        // Replaced/deleted lot-owned surface with Above layer
+        Entity surface = em.Make(7912);
+        em.AddComponentData(surface, new Game.Prefabs.PrefabRef { m_Prefab = surfacePrefab });
+        em.AddComponentData(surface, new Game.Areas.Area());
+        em.AddComponentData(surface, new Game.Areas.Surface());
+        em.AddComponentData(surface, new Game.Areas.SurfaceLayerData(Game.Areas.SurfaceLayer.Above));
+        em.AddComponentData(surface, new Game.Common.Owner { m_Owner = lotHost });
+        em.Buffer(surface,
+            new Game.Areas.Node { m_Position = new float3(1f, 0f, 1f) },
+            new Game.Areas.Node { m_Position = new float3(5f, 0f, 1f) },
+            new Game.Areas.Node { m_Position = new float3(1f, 0f, 5f) });
+
+        // Custom-colored fence edge
+        Entity fNodeA = em.Make(7913);
+        Entity fNodeB = em.Make(7914);
+        em.AddComponentData(fNodeA, new Game.Net.Node { m_Position = new float3(0f, 0f, 0f), m_Rotation = quaternion.identity });
+        em.AddComponentData(fNodeB, new Game.Net.Node { m_Position = new float3(12f, 0f, 0f), m_Rotation = quaternion.identity });
+        Entity fenceEdge = em.Make(7915);
+        em.AddComponentData(fenceEdge, new Game.Prefabs.PrefabRef { m_Prefab = fencePrefab });
+        em.AddComponentData(fenceEdge, new Game.Net.Edge { m_Start = fNodeA, m_End = fNodeB });
+        em.AddComponentData(fenceEdge, new Game.Net.Curve { m_Bezier = StraightLine(new float3(0f, 0f, 0f), new float3(12f, 0f, 0f)), m_Length = 12f });
+        var fenceColor = new Game.Rendering.ColorSet
+        {
+            m_Channel0 = new UnityEngine.Color(0.8f, 0.2f, 0.1f, 1f),
+            m_Channel1 = new UnityEngine.Color(0.1f, 0.7f, 0.3f, 1f),
+            m_Channel2 = new UnityEngine.Color(0.2f, 0.3f, 0.9f, 1f),
+        };
+        em.AddComponentData(fenceEdge, new Game.Net.NetCustomColorVariation { m_ColorSet = fenceColor });
+        em.AddBuffer<Game.Net.SubLane>(fenceEdge);
+        em.Buffer(fNodeA, new Game.Net.ConnectedEdge { m_Edge = fenceEdge });
+        em.Buffer(fNodeB, new Game.Net.ConnectedEdge { m_Edge = fenceEdge });
+
+        // Prop with explicit color variation number
+        Entity prop = em.Make(7916);
+        em.AddComponentData(prop, new Game.Prefabs.PrefabRef { m_Prefab = propPrefab });
+        em.AddComponentData(prop, new Game.Objects.Object());
+        em.AddComponentData(prop, new Game.Objects.Transform { m_Position = new float3(4f, 0f, 4f), m_Rotation = quaternion.identity });
+        em.AddComponentData(prop, new Game.Objects.Surface());
+        em.AddComponentData(prop, new Game.Rendering.MeshColorVariation(3));
+
+        var roots = new HashSet<Entity> { parkDistrict, surface, fenceEdge, prop };
+        var manager = Capture(em, new DeletionPlan(roots, roots, new HashSet<Entity>(), new HashSet<Entity>(), new HashSet<Entity>()));
+        var uiSnap = manager.GetUiSnapshot(UndoAssetMask.All);
+        Check(uiSnap.NextCount == 3 && uiSnap.Counts.Areas == 1 && uiSnap.Counts.Networks == 1 && uiSnap.Counts.Props == 1,
+            "scenario 48: OverlayDistrict is excluded while surface, fence, and prop are captured");
+
+        em.DestroyEntity(surface);
+        em.DestroyEntity(fenceEdge);
+        em.DestroyEntity(fNodeA);
+        em.DestroyEntity(fNodeB);
+        em.DestroyEntity(prop);
+
+        Check(manager.StartUndo(UndoAssetMask.All), "scenario 48: undo starts");
+        var buffer = new EntityCommandBuffer();
+        for (int step = 0; step < 6 && manager.HasActiveUndo; step++)
+        {
+            UnityEngine.Time.frameCount += 5;
+            manager.Step(em, buffer, null, null, isLeftHandTraffic: false, out _);
+        }
+
+        var netColors = ReadEmittedComponents<Game.Net.NetCustomColorVariation>(buffer);
+        Check(netColors.Count == 1 && netColors[0].m_ColorSet == fenceColor,
+            "scenario 48: fence NetCustomColorVariation ColorSet is emitted verbatim");
+
+        var surfaceLayers = ReadEmittedComponents<Game.Areas.SurfaceLayerData>(buffer);
+        Check(surfaceLayers.Count == 1 && surfaceLayers[0].m_Layer == Game.Areas.SurfaceLayer.Above,
+            "scenario 48: surface SurfaceLayerData.Above is emitted verbatim");
+
+        var defs = ReadEmittedComponents<Game.Tools.CreationDefinition>(buffer);
+        bool restoredSurfaceWithOwner = false;
+        for (int i = 0; i < defs.Count; i++)
+        {
+            if (defs[i].m_Prefab == surfacePrefab && defs[i].m_Owner == lotHost)
+            {
+                restoredSurfaceWithOwner = true;
+                break;
+            }
+        }
+        Check(restoredSurfaceWithOwner, "scenario 48: owned surface preserves its surviving lot owner on restore");
+
+        var objDefs = ReadEmittedComponents<Game.Tools.ObjectDefinition>(buffer);
+        Check(objDefs.Count == 1 && objDefs[0].m_ColorVariationNumber == 3,
+            "scenario 48: prop ObjectDefinition.m_ColorVariationNumber is restored");
     }
 
 }

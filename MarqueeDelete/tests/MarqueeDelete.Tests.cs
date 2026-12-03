@@ -4568,6 +4568,39 @@ namespace MarqueeDelete.Tests
                 "LargePropDecal.EdgeClipsInsideBox");
             AssertTrue(!box.IntersectsOrientedRect(outsideCenter, new CoordXZ(3f, 0f), new CoordXZ(0f, 2f)),
                 "LargePropDecal.NonIntersectingRemainsExcluded");
+
+            // 5. 1.7.0f1 Park Adventures overlay district protection & roadside-snapped fence selection
+            var parkDistrict = new EntityFlagsSnapshot { IsSafeArea = true, IsOverlayDistrict = true };
+            AssertEqual(
+                FilterSkipReason.UnsafeAreaType,
+                SelectionClassifier.Evaluate(in parkDistrict, SelectionFilterMask.All, in safety, out _),
+                "ParkOverlayDistrict.AlwaysProtected");
+
+            var attachedFence = new EntityFlagsSnapshot
+            {
+                IsNetwork = true,
+                IsFence = true,
+                HasAttachedParent = true,
+                NetworkKind = NetworkSubKind.Other,
+            };
+            SelectionFilterMask fenceMask = SelectionFilterMask.Networks | SelectionFilterMask.NetworkSubfiltersSpecified | SelectionFilterMask.NetworkOther;
+            AssertEqual(
+                FilterSkipReason.Accepted,
+                SelectionClassifier.Evaluate(in attachedFence, fenceMask, in safety, out SelectionCategory fenceCat),
+                "RoadsideAttachedFence.AcceptedUnderOtherNetworks");
+            AssertEqual(SelectionCategory.Network, fenceCat, "RoadsideAttachedFence.CategoryNetwork");
+
+            var attachedNonFenceNet = new EntityFlagsSnapshot
+            {
+                IsNetwork = true,
+                IsFence = false,
+                HasAttachedParent = true,
+                NetworkKind = NetworkSubKind.Other,
+            };
+            AssertEqual(
+                FilterSkipReason.AttachedChild,
+                SelectionClassifier.Evaluate(in attachedNonFenceNet, fenceMask, in safety, out _),
+                "AttachedNonFenceNetwork.RemainsSkipped");
         }
     }
 }

@@ -39,8 +39,8 @@ namespace MarqueeDelete
     /// </summary>
     public static class Compatibility
     {
-        public const string VerifiedGameVersion = "1.6.4f1";
-        public const string VerifiedGameMvid = "46198354D4F94D23BF327E3C085D8B92";
+        public const string VerifiedGameVersion = "1.7.0f1";
+        public const string VerifiedGameMvid = "A60B64069C4247A2B6FEFC4CB2D36E3D";
 
         private static bool s_Initialized;
         private static string s_DetectedMvid = string.Empty;
@@ -158,6 +158,8 @@ namespace MarqueeDelete
             // Attached lives in Game.Objects, not Game.Common: a wrong name here makes the whole
             // SearchAndPick group look unavailable, which stops every system from registering.
             CheckType("Game.Objects.Attached", missing);
+            CheckType("Game.Areas.OverlayDistrict", missing);
+            CheckType("Game.Prefabs.FenceData", missing);
 
             CompatibilityTier tier;
             string status;
@@ -240,6 +242,9 @@ namespace MarqueeDelete
             CheckType("Game.Common.Applied", missing);
             CheckType("Game.Common.BatchesUpdated", missing);
             CheckType("Game.Net.SubReplacement", missing);
+            CheckType("Game.Areas.SurfaceLayerData", missing);
+            CheckType("Game.Net.NetCustomColorVariation", missing);
+            CheckType("Game.Rendering.MeshColorVariation", missing);
 
             CompatibilityTier tier;
             string status;
