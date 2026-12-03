@@ -23,6 +23,9 @@ namespace MarqueeDelete
         internal const int MinBatchLength = 1;
         internal const int DefaultBudgetMs = 8;
 
+        internal static int NarrowCandidate(int length, bool exceedsImpact, bool needsReview) =>
+            length > 1 && (exceedsImpact || needsReview) ? length / 2 : length;
+
         /// <summary>
         /// Returns the length to try next. A measurement within 25% of the budget keeps the
         /// current length so the batch size does not oscillate around the budget.

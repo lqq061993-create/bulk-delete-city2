@@ -655,10 +655,10 @@ namespace MarqueeDelete
             BuildDeletionPlan(em, result);
             result.Entities.RemoveAll(nodes.Contains);
             result.DeferredNodes = nodes;
-            nodes.IntersectWith(result.Plan.Submitted);
 
             foreach (Entity node in nodes)
             {
+                if (!result.Plan.Submitted.Contains(node)) continue;
                 var snapshot = BuildSnapshot(em, node);
                 AddItem(em, result, node, SelectionCategory.Network, in snapshot);
             }
@@ -1606,27 +1606,45 @@ namespace MarqueeDelete
             return false;
         }
 
-        private static bool IntersectsSegmentXZ(in MarqueeShapeXZ shape, Game.Net.Segment seg)
+        private static bool IntersectsSegmentXZ(in MarqueeShapeXZ shape, Game.Net.Segment seg) =>
+            IntersectsRoadStripXZ(in shape, seg.m_Left, seg.m_Right, maxSplits: 6);
+
+        private static bool IntersectsRoadStripXZ(
+            in MarqueeShapeXZ shape, Bezier4x3 left, Bezier4x3 right, int maxSplits)
         {
-            if (IntersectsBezierXZ(in shape, seg.m_Left, 6) ||
-                IntersectsBezierXZ(in shape, seg.m_Right, 6))
+            Bounds3 leftBounds = MathUtils.Bounds(left);
+            Bounds3 rightBounds = MathUtils.Bounds(right);
+            float2 min = math.min(leftBounds.min.xz, rightBounds.min.xz);
+            float2 max = math.max(leftBounds.max.xz, rightBounds.max.xz);
+            if (max.x < shape.MinX || min.x > shape.MaxX || max.y < shape.MinZ || min.y > shape.MaxZ)
             {
-                return true;
+                return false;
             }
 
-            // Also test cross-ribs between left and right road edges (catches marquees inside wide multi-lane pavement).
-            for (int i = 0; i <= 4; i++)
+            if (maxSplits > 0 && (!IsFlatInXZ(left) || !IsFlatInXZ(right)))
             {
-                float t = i * 0.25f;
-                float3 l = MathUtils.Position(seg.m_Left, t);
-                float3 r = MathUtils.Position(seg.m_Right, t);
-                if (shape.IntersectsSegment(new CoordXZ(l.x, l.z), new CoordXZ(r.x, r.z)))
-                {
-                    return true;
-                }
+                MathUtils.Divide(left, out Bezier4x3 leftStart, out Bezier4x3 leftEnd, 0.5f);
+                MathUtils.Divide(right, out Bezier4x3 rightStart, out Bezier4x3 rightEnd, 0.5f);
+                return IntersectsRoadStripXZ(in shape, leftStart, rightStart, maxSplits - 1) ||
+                       IntersectsRoadStripXZ(in shape, leftEnd, rightEnd, maxSplits - 1);
             }
 
-            return false;
+            // Test the pavement between the two borders so a box inside a wide road still hits it.
+            var startLeft = new CoordXZ(left.a.x, left.a.z);
+            var startRight = new CoordXZ(right.a.x, right.a.z);
+            var endLeft = new CoordXZ(left.d.x, left.d.z);
+            var endRight = new CoordXZ(right.d.x, right.d.z);
+            return shape.IntersectsTriangle(startLeft, startRight, endRight) ||
+                   shape.IntersectsTriangle(startLeft, endRight, endLeft);
+        }
+
+        private static bool IsFlatInXZ(Bezier4x3 curve)
+        {
+            const float maxErrorSquared = 0.25f * 0.25f;
+            float2 start = curve.a.xz;
+            float2 end = curve.d.xz;
+            return math.distancesq(curve.b.xz, math.lerp(start, end, 1f / 3f)) <= maxErrorSquared &&
+                   math.distancesq(curve.c.xz, math.lerp(start, end, 2f / 3f)) <= maxErrorSquared;
         }
 
         private static bool TryPreRejectEntity(

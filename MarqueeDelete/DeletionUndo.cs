@@ -121,6 +121,50 @@ namespace MarqueeDelete
             OperationId = operationId;
             OriginalRoadEdge = originalRoadEdge;
         }
+
+        public bool ExpectsRoad(EntityManager em)
+        {
+            return OriginalRoadEdge != Entity.Null ||
+                   (em.Exists(Prefab) && em.HasComponent<BuildingData>(Prefab) &&
+                    (em.GetComponentData<BuildingData>(Prefab).m_Flags & Game.Prefabs.BuildingFlags.RequireRoad) != 0);
+        }
+    }
+
+    internal readonly struct UndoNetRefreshTarget
+    {
+        public const float HorizontalTolerance = 2.5f;
+        private const float HeightTolerance = 2f;
+
+        public readonly Entity Prefab;
+        public readonly Bezier4x3 Curve;
+
+        public UndoNetRefreshTarget(Entity prefab, Bezier4x3 curve)
+        {
+            Prefab = prefab;
+            Curve = curve;
+        }
+
+        // The game may split a submitted course into multiple live edges, or join it to a neighbor.
+        internal bool Matches(Entity prefab, Bezier4x3 liveCurve)
+        {
+            return prefab == Prefab &&
+                   (FollowsCurve(liveCurve, Curve) || FollowsCurve(Curve, liveCurve));
+        }
+
+        private static bool FollowsCurve(Bezier4x3 candidate, Bezier4x3 reference)
+        {
+            // Interior samples avoid the shared ends of neighboring segments and reject crossings.
+            return IsNearCurve(MathUtils.Position(candidate, 0.5f), reference) &&
+                   IsNearCurve(MathUtils.Position(candidate, 0.2f), reference) &&
+                   IsNearCurve(MathUtils.Position(candidate, 0.8f), reference);
+        }
+
+        private static bool IsNearCurve(float3 point, Bezier4x3 curve)
+        {
+            float distance = MathUtils.Distance(curve.xz, point.xz, out float t);
+            return distance <= HorizontalTolerance &&
+                   math.abs(MathUtils.Position(curve, t).y - point.y) <= HeightTolerance;
+        }
     }
 
     internal sealed class DeletionUndoManager
@@ -143,6 +187,7 @@ namespace MarqueeDelete
         /// road between the same junctions with the same prefab is not going to land inside this by chance.
         /// </summary>
         private const float OwnEdgeLengthTolerance = 0.05f;
+        private const float ExactEndpointLengthTolerance = 0.5f;
         private const float RecordedNodeDriftTolerance = 4.0f;
 
         private enum UndoOperationKind { Boundary, Net, Area, Building, Upgrade, Object, BuildingUnit, SubObjectUnit }
@@ -308,11 +353,9 @@ namespace MarqueeDelete
             public Entity SubmittedStart;
             public Entity SubmittedEnd;
 
-            /// <summary>Where the segment's start sat when it was captured. Used only when both submitted endpoints are unknown, so a same-prefab, same-length road far away cannot be mistaken for this one.</summary>
-            public float3 RecordedStartPos;
-
-            /// <summary>Where the segment's end sat when it was captured; see <see cref="RecordedStartPos"/>.</summary>
-            public float3 RecordedEndPos;
+            // Positions identify the ends that the game creates during playback.
+            public float3 SubmittedStartPos;
+            public float3 SubmittedEndPos;
         }
 
         internal sealed class DetachedSnapshot
@@ -350,7 +393,7 @@ namespace MarqueeDelete
             public readonly List<UndoObjectRecord> Objects = new List<UndoObjectRecord>();
             public string OperationId;
             public readonly List<UndoBuildingRefreshTarget> SubmittedBuildings = new List<UndoBuildingRefreshTarget>();
-            public readonly List<float3> SubmittedNetPositions = new List<float3>();
+            public readonly List<UndoNetRefreshTarget> SubmittedNets = new List<UndoNetRefreshTarget>();
 
             public UndoCategoryCounts Counts;
             public UndoCategoryCounts NotCaptured;
@@ -485,7 +528,7 @@ namespace MarqueeDelete
         private int m_LastStepFrame = -1;
         private int m_LastObservedFrame = -1;
         private readonly List<UndoBuildingRefreshTarget> m_PendingRefreshBuildings = new List<UndoBuildingRefreshTarget>();
-        private readonly List<float3> m_PendingRefreshNetPositions = new List<float3>();
+        private readonly List<UndoNetRefreshTarget> m_PendingRefreshNets = new List<UndoNetRefreshTarget>();
 
         private UndoOperation? m_WaitingOperation;
         private int m_OwnerWaitStarted = -1;
@@ -591,15 +634,15 @@ namespace MarqueeDelete
             m_Tracker.ClearNonAlertFinishedNotice();
         }
 
-        public bool HasPendingConnectionRefresh => m_PendingRefreshBuildings.Count > 0 || m_PendingRefreshNetPositions.Count > 0;
+        public bool HasPendingConnectionRefresh => m_PendingRefreshBuildings.Count > 0 || m_PendingRefreshNets.Count > 0;
 
-        public bool TryConsumeConnectionRefresh(List<UndoBuildingRefreshTarget> buildings, List<float3> netPositions)
+        public bool TryConsumeConnectionRefresh(List<UndoBuildingRefreshTarget> buildings, List<UndoNetRefreshTarget> nets)
         {
             if (!HasPendingConnectionRefresh) return false;
             if (buildings != null) buildings.AddRange(m_PendingRefreshBuildings);
-            if (netPositions != null) netPositions.AddRange(m_PendingRefreshNetPositions);
+            if (nets != null) nets.AddRange(m_PendingRefreshNets);
             m_PendingRefreshBuildings.Clear();
-            m_PendingRefreshNetPositions.Clear();
+            m_PendingRefreshNets.Clear();
             return true;
         }
 
@@ -607,7 +650,7 @@ namespace MarqueeDelete
         {
             if (snap == null) return;
             m_PendingRefreshBuildings.AddRange(snap.SubmittedBuildings);
-            m_PendingRefreshNetPositions.AddRange(snap.SubmittedNetPositions);
+            m_PendingRefreshNets.AddRange(snap.SubmittedNets);
         }
 
         public bool DismissFinishedNotice()
@@ -644,7 +687,7 @@ namespace MarqueeDelete
             m_DeletionCapture = null;
             m_FrozenBatchCapture = null;
             m_PendingRefreshBuildings.Clear();
-            m_PendingRefreshNetPositions.Clear();
+            m_PendingRefreshNets.Clear();
             InvalidateLiveSpatialCaches();
             m_ResolvedOwners.Clear();
             m_FailedOwners.Clear();
@@ -1249,7 +1292,7 @@ namespace MarqueeDelete
             m_JunctionSnapshotNodes = 0;
 
             m_PendingRefreshBuildings.Clear();
-            m_PendingRefreshNetPositions.Clear();
+            m_PendingRefreshNets.Clear();
             InvalidateLiveSpatialCaches();
             m_ResolvedOwners.Clear();
             m_FailedOwners.Clear();
@@ -1317,7 +1360,7 @@ namespace MarqueeDelete
             }
 
             m_PendingRefreshBuildings.Clear();
-            m_PendingRefreshNetPositions.Clear();
+            m_PendingRefreshNets.Clear();
             InvalidateLiveSpatialCaches();
             m_ResolvedOwners.Clear();
             m_FailedOwners.Clear();
@@ -1523,27 +1566,24 @@ namespace MarqueeDelete
                                     (op.HasOwner || (NetLinksIntact(em, op.Net, op.NetIndex, snap) && LaneEvidenceConfirmed(op.Net)));
                             if (valid)
                             {
-                                Entity submittedStart, submittedEnd;
-                                if (EmitNetRecord(em, ecb, op.Net, op.HasOwner, owner, 2.0f, out submittedStart, out submittedEnd, snap))
+                                if (EmitNetRecord(em, ecb, op.Net, op.HasOwner, owner, 2.0f, out NetCourse submitted, snap))
                                 {
                                     if (!op.HasOwner)
                                     {
-                                        // Remembered so a later re-decide (after a pause) can recognise this
-                                        // segment as this undo's own work instead of a road the player spliced
-                                        // in. The submitted endpoints are kept, not the recorded ones: a dead
-                                        // junction is submitted as Entity.Null and the game builds a new one.
+                                        // The submitted course may have snapped to a surviving junction.
+                                        // Use its shape when later batches check who built this edge.
                                         snap.EmittedNets.Add(new EmittedNet
                                         {
                                             Prefab = op.Net.Prefab,
-                                            Length = op.Net.Length,
-                                            SubmittedStart = submittedStart,
-                                            SubmittedEnd = submittedEnd,
-                                            RecordedStartPos = op.Net.StartPos,
-                                            RecordedEndPos = op.Net.EndPos,
+                                            Length = submitted.m_Length,
+                                            SubmittedStart = submitted.m_StartPosition.m_Entity,
+                                            SubmittedEnd = submitted.m_EndPosition.m_Entity,
+                                            SubmittedStartPos = submitted.m_StartPosition.m_Position,
+                                            SubmittedEndPos = submitted.m_EndPosition.m_Position,
                                         });
                                         snap.EmittedNetIndices.Add(op.NetIndex);
-                                        Bezier4x3 curve = op.Net.Curve;
-                                        snap.SubmittedNetPositions.Add(0.125f * (curve.a + curve.d) + 0.375f * (curve.b + curve.c));
+                                        if (!op.Net.IsNodeOnly)
+                                            snap.SubmittedNets.Add(new UndoNetRefreshTarget(op.Net.Prefab, submitted.m_Curve));
                                     }
                                 }
                                 else
@@ -2166,7 +2206,7 @@ namespace MarqueeDelete
 
             probe.HasNetNode = true;
             probe.ActualIds = ReadLinkIdentities(em, node, Entity.Null);
-            probe.ActualLinks = ReadLinkCount(em, node);
+            probe.ActualLinks = probe.ActualIds?.Length ?? -1;
             return probe;
         }
 
@@ -2465,13 +2505,14 @@ namespace MarqueeDelete
         private static int ClaimTier(EntityManager em, in EdgeShape shape, in EmittedNet emitted)
         {
             if (emitted.Prefab != shape.Prefab) return 0;
-            if (math.abs(shape.Length - emitted.Length) > OwnEdgeLengthTolerance) return 0;
 
             bool startUnknown = emitted.SubmittedStart == Entity.Null;
             bool endUnknown = emitted.SubmittedEnd == Entity.Null;
+            float lengthDelta = math.abs(shape.Length - emitted.Length);
 
             if (!startUnknown && !endUnknown)
             {
+                if (lengthDelta > ExactEndpointLengthTolerance) return 0;
                 bool forward = shape.Start == emitted.SubmittedStart && shape.End == emitted.SubmittedEnd;
                 bool reverse = shape.Start == emitted.SubmittedEnd && shape.End == emitted.SubmittedStart;
                 return (forward || reverse) ? 1 : 0;
@@ -2479,15 +2520,17 @@ namespace MarqueeDelete
 
             if (startUnknown ^ endUnknown)
             {
+                if (lengthDelta > ExactEndpointLengthTolerance) return 0;
                 Entity known = startUnknown ? emitted.SubmittedEnd : emitted.SubmittedStart;
                 Entity farEnd = shape.Start == known ? shape.End :
                     shape.End == known ? shape.Start : Entity.Null;
-                float3 recordedFarEnd = startUnknown ? emitted.RecordedStartPos : emitted.RecordedEndPos;
+                float3 submittedFarEnd = startUnknown ? emitted.SubmittedStartPos : emitted.SubmittedEndPos;
                 return TryReadJunctionPosition(em, farEnd, out float3 position) &&
-                       Distance3(position, recordedFarEnd) <= RecordedNodeDriftTolerance ? 2 : 0;
+                       Distance3(position, submittedFarEnd) <= RecordedNodeDriftTolerance ? 2 : 0;
             }
 
-            return EdgeMeetsRecordedGeometry(em, shape, emitted) ? 3 : 0;
+            if (lengthDelta > OwnEdgeLengthTolerance) return 0;
+            return EdgeMeetsSubmittedEndpoints(em, shape, emitted) ? 3 : 0;
         }
 
         /// <summary>
@@ -2533,28 +2576,25 @@ namespace MarqueeDelete
         }
 
         /// <summary>
-        /// True when the edge stands where the recorded segment stood at <em>both</em> ends, in either
-        /// direction, within <see cref="NetConnectivityPolicy.EndpointTolerance"/> in three dimensions.
-        /// One end alone is not enough: it only says the road is near one of the recorded junctions, and
-        /// a road leaving that junction the other way satisfies it while occupying the ground this
-        /// segment needs. Height is part of the distance because an interchange stacks junctions at one
-        /// XZ, and a rebuilt junction keeps the recorded ground position.
+        /// Requires both ends to match the submitted positions in three dimensions, in either direction.
+        /// One end alone is not enough because several roads can leave the same junction. Including
+        /// height distinguishes junctions at different levels of an interchange.
         ///
         /// Both ends inside the tolerance still says nothing about the road between them: the curve is
         /// not compared, so a road the player built over the same ground, leaving the same two rebuilt
         /// junctions with the same prefab and a near-identical length, is accepted as this undo's own.
         /// This case narrows the earlier single-ended test; it does not remove the misidentification.
         /// </summary>
-        private static bool EdgeMeetsRecordedGeometry(EntityManager em, in EdgeShape shape, in EmittedNet emitted)
+        private static bool EdgeMeetsSubmittedEndpoints(EntityManager em, in EdgeShape shape, in EmittedNet emitted)
         {
             if (!TryReadJunctionPosition(em, shape.Start, out float3 start)) return false;
             if (!TryReadJunctionPosition(em, shape.End, out float3 end)) return false;
 
             float tolerance = NetConnectivityPolicy.EndpointTolerance;
-            bool forward = Distance3(start, emitted.RecordedStartPos) <= tolerance &&
-                           Distance3(end, emitted.RecordedEndPos) <= tolerance;
-            bool reverse = Distance3(start, emitted.RecordedEndPos) <= tolerance &&
-                           Distance3(end, emitted.RecordedStartPos) <= tolerance;
+            bool forward = Distance3(start, emitted.SubmittedStartPos) <= tolerance &&
+                           Distance3(end, emitted.SubmittedEndPos) <= tolerance;
+            bool reverse = Distance3(start, emitted.SubmittedEndPos) <= tolerance &&
+                           Distance3(end, emitted.SubmittedStartPos) <= tolerance;
             return forward || reverse;
         }
 
@@ -2602,7 +2642,7 @@ namespace MarqueeDelete
         private static bool IsFinite(float2 v) => math.all(math.isfinite(v));
         private static bool IsFinite(quaternion q) => math.all(math.isfinite(q.value));
 
-        private static bool IsBezierFinite(Bezier4x3 b) =>
+        internal static bool IsBezierFinite(Bezier4x3 b) =>
             IsFinite(b.a) && IsFinite(b.b) && IsFinite(b.c) && IsFinite(b.d);
 
         private static bool IsSubNetOf(EntityManager em, Entity parent, Entity edge)
@@ -2868,8 +2908,6 @@ namespace MarqueeDelete
                 HasCustomColor = hasCustomColor,
                 CustomColor = customColor,
                 Seed = ReadSeed(em, entity, prefab),
-                StartLinks = ReadLinkCount(em, edge.m_Start),
-                EndLinks = ReadLinkCount(em, edge.m_End),
                 IsNodeOnly = false,
                 StartParentMesh = startParentMesh,
                 EndParentMesh = endParentMesh,
@@ -2878,6 +2916,8 @@ namespace MarqueeDelete
             };
             rec.StartLinkIds = ReadLinkIdentities(em, edge.m_Start, entity);
             rec.EndLinkIds = ReadLinkIdentities(em, edge.m_End, entity);
+            rec.StartLinks = rec.StartLinkIds?.Length ?? -1;
+            rec.EndLinks = rec.EndLinkIds?.Length ?? -1;
             ReadLaneEvidence(em, entity, out rec.LaneCount, out rec.LaneOwned, out rec.LaneForeign);
             return true;
         }
@@ -2991,17 +3031,6 @@ namespace MarqueeDelete
             laneForeign = foreign;
         }
 
-        /// <summary>Number of edges meeting a junction, or -1 when the buffer is not readable.</summary>
-        private static int ReadLinkCount(EntityManager em, Entity node)
-        {
-            if (node == Entity.Null || !em.Exists(node) || !em.HasBuffer<ConnectedEdge>(node))
-            {
-                return -1;
-            }
-
-            return em.GetBuffer<ConnectedEdge>(node, true).Length;
-        }
-
         /// <summary>
         /// Records which edges met a junction, by index and version, leaving out the segment being
         /// captured. Returns null when the junction cannot be read at all: an unreadable junction is
@@ -3049,7 +3078,8 @@ namespace MarqueeDelete
 
         private static bool IsLinkCandidate(EntityManager em, Entity edge, Entity self)
         {
-            return edge != Entity.Null && edge != self && em.Exists(edge) && !em.HasComponent<Deleted>(edge);
+            return edge != Entity.Null && edge != self && em.Exists(edge) &&
+                   em.HasComponent<Edge>(edge) && !em.HasComponent<Deleted>(edge) && !em.HasComponent<Temp>(edge);
         }
 
         private static int CompareLinkIdentity(Entity a, Entity b)
@@ -3610,12 +3640,10 @@ namespace MarqueeDelete
             bool hasOwner,
             Entity ownerEntity,
             float liveNodeTolerance,
-            out Entity submittedStart,
-            out Entity submittedEnd,
+            out NetCourse submitted,
             UndoSnapshot snapshot = null)
         {
-            submittedStart = Entity.Null;
-            submittedEnd = Entity.Null;
+            submitted = default;
             if (rec.Prefab == Entity.Null || !em.Exists(rec.Prefab))
             {
                 return false;
@@ -3669,6 +3697,7 @@ namespace MarqueeDelete
                 if (rec.HasUpgraded) ecb.AddComponent(nodeCarrier, new Upgraded { m_Flags = rec.UpgradedFlags });
                 ecb.AddComponent<Updated>(nodeCarrier);
                 ecb.AddComponent<Deleted>(nodeCarrier);
+                submitted = nodeCourse;
                 return true;
             }
 
@@ -3814,8 +3843,7 @@ namespace MarqueeDelete
             }
             ecb.AddComponent<Updated>(carrier);
             ecb.AddComponent<Deleted>(carrier);
-            submittedStart = startEntity;
-            submittedEnd = endEntity;
+            submitted = course;
             return true;
         }
 
@@ -4638,7 +4666,7 @@ namespace MarqueeDelete
                     UndoNetRecord net = sub.SubNets[i];
                     if (ValidPrefab<Game.Prefabs.NetData>(em, net.Prefab) &&
                         (net.IsNodeOnly || IsBezierFinite(net.Curve)) &&
-                        EmitNetRecord(em, ecb, net, true, liveOwner, 2.0f, out _, out _))
+                        EmitNetRecord(em, ecb, net, true, liveOwner, 2.0f, out _))
                     {
                         restored++;
                         emittedSubNets = true;

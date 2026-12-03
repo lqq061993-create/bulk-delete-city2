@@ -91,9 +91,14 @@ internal static class HarnessProgram
 
         Run("scenario 47 (shared road access nodes and fixed anchors keep coherent heights)", ScenarioSharedTerrainAdjustedEndpoints);
         Run("scenario 48 (1.7.0f1 Park District guard, fence custom color, surface layer & owner, object color variation)", Scenario170FidelityAndGuards);
+        Run("scenario 49 (a road snapped before replay remains recognizable to the next batch)", ScenarioAdjustedCourseRecognized);
+        Run("scenario 50 (non-road cleanup entities do not become foreign junction links)", ScenarioCleanupStubIsNotRoad);
+        Run("scenario 51 (split or merged restored roads still trigger roadside refresh)", ScenarioRestoredRoadRefreshGeometry);
+        Run("scenario 52 (restored buildings still expect a road that was removed earlier)", ScenarioRestoredBuildingNeedsMissingRoad);
+        Run("scenario 53 (terrain length delta on known junctions stays claimed and drifted roads still refresh)", ScenarioTerrainLengthDeltaAndDriftedRefresh);
 
         Console.WriteLine(s_Failures == 0
-            ? "Undo harness: 48 scenarios, " + s_Checks + " checks passed"
+            ? "Undo harness: 53 scenarios, " + s_Checks + " checks passed"
             : "Undo harness: " + s_Failures + " of " + s_Checks + " checks failed");
         return s_Failures == 0 ? 0 : 1;
     }
@@ -1950,8 +1955,10 @@ internal static class HarnessProgram
 
         Check(manager.HasPendingConnectionRefresh, "scenario 26: connection refresh queued after building restore");
         var bldPositions = new List<UndoBuildingRefreshTarget>();
-        var netPositions = new List<float3>();
-        Check(manager.TryConsumeConnectionRefresh(bldPositions, netPositions) && bldPositions.Count == 1 && bldPositions[0].Position.Equals(bldPos) && bldPositions[0].Prefab == bldPrefab && bldPositions[0].OriginalRoadEdge == street,
+        var roadTargets = new List<UndoNetRefreshTarget>();
+        Check(manager.TryConsumeConnectionRefresh(bldPositions, roadTargets) && bldPositions.Count == 1 &&
+              bldPositions[0].Position.Equals(bldPos) && bldPositions[0].Prefab == bldPrefab &&
+              bldPositions[0].OriginalRoadEdge == street && bldPositions[0].ExpectsRoad(em) && roadTargets.Count == 0,
             "scenario 26: consumed refresh list contains restored building position");
         Check(!manager.HasPendingConnectionRefresh, "scenario 26: refresh queue clears after consumption");
 
@@ -3706,6 +3713,140 @@ internal static class HarnessProgram
             RunToCompletion(em, manager, restored);
             Check(restored.Count == 2, "scenario 44: both runs reconnect the same two recorded roads");
         }
+    }
+
+    private static void ScenarioAdjustedCourseRecognized()
+    {
+        foreach (bool pause in new[] { false, true })
+        {
+            Fixture fx = Build();
+            EntityManager em = fx.Em;
+            DeletionUndoManager manager = Capture(em, fx.Plan);
+            DeleteSegment(em, fx.EdgeAB);
+            DeleteSegment(em, fx.EdgeBC);
+
+            var start = em.GetComponentData<Game.Net.Node>(fx.NodeA);
+            start.m_Position.x += 2.75f;
+            em.Set(fx.NodeA, start);
+
+            Check(manager.StartUndo(UndoAssetMask.Networks), "scenario 49: undo starts");
+            EntityCommandBuffer first = StepOnce(em, manager, out _);
+            var firstCourses = ReadEmittedComponents<Game.Tools.NetCourse>(first);
+            Check(firstCourses.Count == 1 && math.abs(firstCourses[0].m_Length - 97.25f) < 0.02f,
+                "scenario 49: the first course uses the snapped endpoint and adjusted length");
+            ReplayBarrier(em, first);
+            if (pause)
+            {
+                Check(manager.CancelActiveUndo(), "scenario 49: snapshot pauses after the adjusted road");
+                Check(manager.StartUndo(UndoAssetMask.Networks), "scenario 49: the snapshot resumes");
+            }
+
+            var rebuilt = new List<Entity>();
+            RunToCompletion(em, manager, rebuilt);
+            Check(rebuilt.Count == 1 && LiveEdgeCount(em) == 2 && manager.NetIdentityRejected == 0,
+                "scenario 49: the next road accepts the adjusted earlier segment (paused: " + pause + ")");
+            var targets = new List<UndoNetRefreshTarget>();
+            Check(manager.TryConsumeConnectionRefresh(null, targets) && targets.Count == 2 && firstCourses.Count == 1 &&
+                  targets[0].Curve.a.Equals(firstCourses[0].m_StartPosition.m_Position),
+                "scenario 49: road observation uses the submitted course, including the snapped endpoint");
+        }
+    }
+
+    private static void ScenarioCleanupStubIsNotRoad()
+    {
+        Fixture fx = Build();
+        EntityManager em = fx.Em;
+        DeletionUndoManager manager = Capture(em, fx.Plan);
+        DeleteSegment(em, fx.EdgeAB);
+        DeleteSegment(em, fx.EdgeBC);
+        Entity cleanupStub = em.Make(800099);
+        Link(em, fx.NodeB, cleanupStub);
+        Check(manager.StartUndo(UndoAssetMask.Networks), "scenario 50: undo starts");
+        var rebuilt = new List<Entity>();
+        RunToCompletion(em, manager, rebuilt);
+        Check(rebuilt.Count == 2 && manager.NetIdentityRejected == 0,
+            "scenario 50: a stale buffer reference to a cleanup stub does not look like a real road splice");
+    }
+
+    private static void ScenarioRestoredRoadRefreshGeometry()
+    {
+        var em = new EntityManager();
+        Entity road = MakeNetPrefab(em, 7901);
+        Entity otherRoad = MakeNetPrefab(em, 7902);
+        var target = new UndoNetRefreshTarget(road, StraightLine(float3.zero, new float3(100f, 0f, 0f)));
+
+        var firstPiece = StraightLine(float3.zero, new float3(30f, 0f, 0f));
+        var secondPiece = StraightLine(new float3(100f, 0f, 0f), new float3(30f, 0f, 0f));
+        var mergedRoad = StraightLine(new float3(-200f, 0f, 0f), new float3(100f, 0f, 0f));
+        var crossing = StraightLine(new float3(50f, 0f, -10f), new float3(50f, 0f, 10f));
+        var overpass = StraightLine(new float3(0f, 8f, 0f), new float3(100f, 8f, 0f));
+        var parallel = StraightLine(new float3(0f, 0f, 5f), new float3(100f, 0f, 5f));
+
+        Check(target.Matches(road, firstPiece) && target.Matches(road, secondPiece),
+            "scenario 51: both pieces of a split road match despite having new midpoints");
+        Check(target.Matches(road, mergedRoad),
+            "scenario 51: a longer road containing the restored course matches");
+        Check(!target.Matches(road, crossing) && !target.Matches(road, overpass) &&
+              !target.Matches(road, parallel) && !target.Matches(otherRoad, firstPiece),
+            "scenario 51: crossing, elevated, parallel, and different-prefab roads do not match");
+    }
+
+    private static void ScenarioRestoredBuildingNeedsMissingRoad()
+    {
+        var em = new EntityManager();
+        Entity buildingPrefab = MakeObjectPrefab(em, 7903);
+        em.AddComponentData(buildingPrefab, new Game.Prefabs.BuildingData { m_Flags = Game.Prefabs.BuildingFlags.RequireRoad });
+        Entity building = em.Make(7904);
+        em.AddComponentData(building, new Game.Prefabs.PrefabRef { m_Prefab = buildingPrefab });
+        em.AddComponentData(building, new Game.Objects.Transform { m_Position = float3.zero, m_Rotation = quaternion.identity });
+        em.AddComponentData(building, new Game.Buildings.Building { m_RoadEdge = Entity.Null });
+        var roots = new HashSet<Entity> { building };
+        var plan = new DeletionPlan(roots, roots, new HashSet<Entity>(), new HashSet<Entity>(), new HashSet<Entity>());
+        DeletionUndoManager manager = Capture(em, plan);
+        em.DestroyEntity(building);
+        Check(manager.StartUndo(UndoAssetMask.Buildings), "scenario 52: undo starts");
+        StepOnce(em, manager, out bool completed);
+
+        var targets = new List<UndoBuildingRefreshTarget>();
+        Check(completed && manager.TryConsumeConnectionRefresh(targets, null) && targets.Count == 1 &&
+              targets[0].OriginalRoadEdge == Entity.Null && targets[0].ExpectsRoad(em),
+            "scenario 52: the original road is absent but the zoned building still gets access follow-ups");
+        Entity optionalPrefab = MakeObjectPrefab(em, 7905);
+        var optional = new UndoBuildingRefreshTarget(optionalPrefab, float3.zero, quaternion.identity, "optional", Entity.Null);
+        Check(!optional.ExpectsRoad(em), "scenario 52: an optional road does not force access follow-ups");
+    }
+
+    private static void ScenarioTerrainLengthDeltaAndDriftedRefresh()
+    {
+        Fixture fx = Build();
+        EntityManager em = fx.Em;
+        DeletionUndoManager manager = Capture(em, fx.Plan);
+        DeleteSegment(em, fx.EdgeAB);
+        DeleteSegment(em, fx.EdgeBC);
+
+        Check(manager.StartUndo(UndoAssetMask.Networks), "scenario 53: undo starts");
+        EntityCommandBuffer first = StepOnce(em, manager, out _);
+        List<Entity> firstRebuilt = ReplayBarrier(em, first);
+        Check(firstRebuilt.Count == 1, "scenario 53: first road rebuilt");
+        if (firstRebuilt.Count == 1)
+        {
+            // Simulate terrain/grade projection slightly changing 3D curve length by 0.25m.
+            Game.Net.Curve curve = em.GetComponentData<Game.Net.Curve>(firstRebuilt[0]);
+            curve.m_Length += 0.25f;
+            em.Components(firstRebuilt[0])[typeof(Game.Net.Curve)] = curve;
+        }
+
+        var secondRebuilt = new List<Entity>();
+        RunToCompletion(em, manager, secondRebuilt);
+        Check(secondRebuilt.Count == 1 && LiveEdgeCount(em) == 2 && LastAuditContains("NetIdentityRejected: 0"),
+            "scenario 53: a 0.25m terrain length delta on known junctions is still recognized as this undo's own road");
+
+        Entity road = MakeNetPrefab(em, 7906);
+        var target = new UndoNetRefreshTarget(road, StraightLine(float3.zero, new float3(100f, 0f, 0f)));
+        var drifted = StraightLine(new float3(0f, 0f, 2.2f), new float3(100f, 0f, 2.2f));
+        var parallel = StraightLine(new float3(0f, 0f, 5f), new float3(100f, 0f, 5f));
+        Check(target.Matches(road, drifted) && !target.Matches(road, parallel),
+            "scenario 53: UndoNetRefreshTarget tolerates 2.2m lateral drift while still rejecting a 5m parallel road");
     }
 
     private static void ScenarioSharedTerrainAdjustedEndpoints()

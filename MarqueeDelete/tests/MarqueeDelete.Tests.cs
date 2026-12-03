@@ -67,6 +67,7 @@ namespace MarqueeDelete.Tests
             TestInvalidGeometryFallbackHighlights();
             TestFastDragReleaseRightClickUiGatingAndUndoScope();
             TestDragAbortOnFocusLossAndGuards();
+            TestDragReleaseAcrossUi();
             TestMarqueeShapePolygonsAndFreehand();
             TestBatch5aModeSwitchAndPolygonStateMachine();
             TestBatch5bFreehandScanlineAndAllModeTransitions();
@@ -279,6 +280,18 @@ namespace MarqueeDelete.Tests
             AssertTrue(
                 !q.IntersectsTriangle(new CoordXZ(30f, 30f), new CoordXZ(40f, 30f), new CoordXZ(35f, 40f)),
                 "Triangle.OutsideMarquee");
+
+            var diamond = MarqueeShapeXZ.FromPolygon(new[]
+            {
+                new CoordXZ(10, 0), new CoordXZ(20, 10),
+                new CoordXZ(10, 20), new CoordXZ(0, 10)
+            });
+            var outsidePoint = new CoordXZ(1, 1);
+            AssertTrue(!diamond.IntersectsTriangle(outsidePoint, outsidePoint, outsidePoint),
+                "Triangle.DegenerateOutsideActualPolygon");
+            var invalidPoint = new CoordXZ(float.NaN, float.NaN);
+            AssertTrue(!q.IntersectsTriangle(invalidPoint, invalidPoint, invalidPoint),
+                "Triangle.DoesNotMatchNonFiniteGeometry");
         }
 
         private static void TestClassificationAndBug1Regression()
@@ -2805,6 +2818,45 @@ namespace MarqueeDelete.Tests
             AssertTrue(!session.Dragging && !session.PointerPressed, "RectStep.FocusLossStopsDrag");
         }
 
+        private static void TestDragReleaseAcrossUi()
+        {
+            var gate = new EscapeFrameGate();
+            var session = new MarqueeToolSession();
+            var press = MakeStepInput(gate, 1, 100.0);
+            press.LeftPressedThisFrame = true;
+            press.PressGroundWorldXZ = new CoordXZ(0f, 0f);
+            AssertEqual(ToolStepOutcome.RectanglePressStarted, session.StepFrame(in press).Outcome,
+                "DragAcrossUi.StartOnMap");
+
+            var drag = MakeStepInput(gate, 2, 100.1);
+            drag.LeftStillPressed = true;
+            drag.CursorScreenX = press.CursorScreenX + 25f;
+            drag.CursorWorldXZ = new CoordXZ(25f, 30f);
+            AssertEqual(ToolStepOutcome.RectanglePromotedToDrag, session.StepFrame(in drag).Outcome,
+                "DragAcrossUi.ValidMapDrag");
+
+            var release = MakeStepInput(gate, 3, 100.2);
+            release.MouseOverUi = true;
+            release.CursorWorldXZ = new CoordXZ(400f, 500f);
+            AssertEqual(ToolStepOutcome.RectangleCompleteDrag, session.StepFrame(in release).Outcome,
+                "DragAcrossUi.ReleaseClosesCurrentRectangle");
+            AssertEqual(drag.CursorWorldXZ, session.DragEndXZ, "DragAcrossUi.PreservesLastMapPoint");
+
+            session.StepFrame(in press);
+            release.CursorScreenX = press.CursorScreenX + 25f;
+            AssertEqual(ToolStepOutcome.CancelledActiveInteraction, session.StepFrame(in release).Outcome,
+                "DragAcrossUi.FastReleaseWithoutAMapEndpointDoesNotReplaceSelection");
+
+            session.SetMode(MarqueeSelectionMode.Freehand);
+            session.StepFrame(in press);
+            session.StepFrame(in drag);
+            int knownPoints = session.FreehandDraft.Count;
+            drag.MouseOverUi = true;
+            drag.CursorWorldXZ = new CoordXZ(400f, 500f);
+            session.StepFrame(in drag);
+            AssertEqual(knownPoints, session.FreehandDraft.Count, "DragAcrossUi.DoesNotRecordFreehandPointUnderPanel");
+        }
+
         private static void TestBatch5bFreehandScanlineAndAllModeTransitions()
         {
             var gate = new EscapeFrameGate();
@@ -3611,6 +3663,9 @@ namespace MarqueeDelete.Tests
             AssertTrue(UndoRefreshLogic.IsRestoredBuildingRoadCandidate(60f, 28f, true, 1f), "UndoRefresh.DisconnectedLotFindsSameLevelRoad");
             AssertTrue(!UndoRefreshLogic.IsRestoredBuildingRoadCandidate(20f, 0f, true, -8f), "UndoRefresh.DisconnectedLotDoesNotUseTunnel");
             AssertTrue(!UndoRefreshLogic.IsRestoredBuildingRoadCandidate(20f, 0f, true, 8f), "UndoRefresh.DisconnectedLotDoesNotUseOverpass");
+            AssertTrue(UndoRefreshLogic.IsRestoredBuildingPathwayCandidate(8f, 0.5f), "UndoRefresh.PathwayAdjacentSameLevelMatches");
+            AssertTrue(!UndoRefreshLogic.IsRestoredBuildingPathwayCandidate(18f, 0.5f), "UndoRefresh.DistantPathwaySkipped");
+            AssertTrue(!UndoRefreshLogic.IsRestoredBuildingPathwayCandidate(4f, 6f), "UndoRefresh.ElevatedPathwaySkipped");
 
             // 8. LocalConnect reconciliation math (CreationFlags.Permanent building SubNets <-> permanent streets)
             float pedRadius = UndoRefreshLogic.ComputeLocalConnectRadius(nodeDefaultWidth: 2f, searchDistance: 1f);

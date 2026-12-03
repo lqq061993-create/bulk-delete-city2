@@ -1663,7 +1663,7 @@ namespace MarqueeDelete
 
         public bool IntersectsTriangle(CoordXZ t0, CoordXZ t1, CoordXZ t2)
         {
-            if (!IsFinite())
+            if (!IsFinite() || !IsFiniteCoord(t0) || !IsFiniteCoord(t1) || !IsFiniteCoord(t2))
             {
                 return false;
             }
@@ -2024,6 +2024,12 @@ namespace MarqueeDelete
 
         private static bool PointInTriangle(CoordXZ p, CoordXZ a, CoordXZ b, CoordXZ c)
         {
+            // Degenerate triangles can still intersect along their edges.
+            if (Math.Abs(CoordXZ.Cross(b - a, c - a)) <= 1e-6f)
+            {
+                return false;
+            }
+
             float d0 = CoordXZ.Cross(b - a, p - a);
             float d1 = CoordXZ.Cross(c - b, p - b);
             float d2 = CoordXZ.Cross(a - c, p - c);
@@ -3109,26 +3115,23 @@ namespace MarqueeDelete
             float dy = input.CursorScreenY - PressScreenY;
             PointerPressOutcome pressOutcome = MarqueePointerLogic.ResolvePressUpdate(dx, dy, input.LeftStillPressed);
 
+            bool hasMapPoint = input.HasCursorWorld && !input.MouseOverUi;
             if (pressOutcome == PointerPressOutcome.PromoteToDrag)
             {
+                if (!hasMapPoint) return;
                 PointerPressed = false;
                 Dragging = true;
                 DragStartXZ = PressWorldXZ;
                 DragStartY = PressWorldY;
-                DragEndXZ = input.HasCursorWorld ? input.CursorWorldXZ : PressWorldXZ;
-                DragEndY = input.HasCursorWorld ? input.CursorWorldY : PressWorldY;
+                DragEndXZ = input.CursorWorldXZ;
+                DragEndY = input.CursorWorldY;
                 res.ShouldClearEmptyNotice = !input.HasPending;
                 res.Outcome = ToolStepOutcome.RectanglePromotedToDrag;
             }
             else if (pressOutcome == PointerPressOutcome.CompleteDragOnRelease)
             {
                 PointerPressed = false;
-                if (MarqueePointerLogic.ResolveDragUpdate(
-                        input.AllowInput && !input.ColorModalOpen,
-                        input.ImportantModalOpen,
-                        input.HasActiveUndo,
-                        input.HasQueuedDeletion,
-                        stillPressed: false) == DragUpdateOutcome.Cancel)
+                if (!hasMapPoint)
                 {
                     CancelActiveInteraction();
                     res.ShouldResetHighlights = true;
@@ -3138,15 +3141,15 @@ namespace MarqueeDelete
 
                 DragStartXZ = PressWorldXZ;
                 DragStartY = PressWorldY;
-                DragEndXZ = input.HasCursorWorld ? input.CursorWorldXZ : PressWorldXZ;
-                DragEndY = input.HasCursorWorld ? input.CursorWorldY : PressWorldY;
+                DragEndXZ = input.CursorWorldXZ;
+                DragEndY = input.CursorWorldY;
                 res.ShouldClearEmptyNotice = !input.HasPending;
                 res.Outcome = ToolStepOutcome.RectangleCompleteDrag;
             }
             else if (pressOutcome == PointerPressOutcome.SingleClick)
             {
                 PointerPressed = false;
-                res.Outcome = ToolStepOutcome.RectangleSingleClickAdd;
+                res.Outcome = input.MouseOverUi ? ToolStepOutcome.RectanglePressCleared : ToolStepOutcome.RectangleSingleClickAdd;
             }
         }
 
@@ -3167,7 +3170,7 @@ namespace MarqueeDelete
                 return;
             }
 
-            if (input.HasCursorWorld)
+            if (input.HasCursorWorld && !input.MouseOverUi)
             {
                 DragEndXZ = input.CursorWorldXZ;
                 DragEndY = input.CursorWorldY;
@@ -3199,7 +3202,7 @@ namespace MarqueeDelete
                 return;
             }
 
-            if (input.HasCursorWorld)
+            if (input.HasCursorWorld && !input.MouseOverUi)
             {
                 FreehandDraft.AppendPointIfFarEnough(input.CursorWorldXZ, input.CursorWorldY);
             }

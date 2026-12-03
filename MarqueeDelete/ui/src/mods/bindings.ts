@@ -202,6 +202,10 @@ export function confirmSkipReviewDelete(): void {
     trigger(GROUP, "confirmSkipReview");
 }
 
+export function confirmPartialUndoDelete(selectionRevision: number): void {
+    trigger(GROUP, "confirmPartialUndo", selectionRevision);
+}
+
 export function confirmImportantDelete(): void {
     trigger(GROUP, "confirmImportant");
 }

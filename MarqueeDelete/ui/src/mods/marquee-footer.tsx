@@ -4,11 +4,13 @@ import {
     cancelUndo,
     clearSelection,
     confirmDelete,
+    confirmPartialUndoDelete,
     confirmSkipReviewDelete,
     continueInterruptedDeletion,
     discardInterruptedDeletion,
     dismissUndoNotice,
     restoreLastSelection,
+    reviewInterruptedDeletion,
     setImpactReportOpen,
     stopUndo,
     switchFromBulldoze,
@@ -618,7 +620,11 @@ export function MarqueeFooter(props: {
 
     const hasPending = !sel.dragging && sel.pending && sel.count > 0;
     const hasInterruptedDeletion = sel.interruptedDeletionCount > 0;
-    const directDelete = !editingRoadFacilities && !sel.confirm && !hasInterruptedDeletion;
+    const needsRemainingReview = sel.notice === "deletion_changed";
+    const partialUndoNotice = "undo_capture_limit|";
+    const needsPartialUndoConfirmation = sel.notice.startsWith(partialUndoNotice);
+    const partialUndoRevision = Number(sel.notice.slice(partialUndoNotice.length));
+    const directDelete = !editingRoadFacilities && !sel.confirm && !hasInterruptedDeletion && !needsPartialUndoConfirmation;
 
     React.useEffect(() => {
         if (!active || !hasPending || sel.dragging || modalOpen) {
@@ -626,11 +632,13 @@ export function MarqueeFooter(props: {
         }
         const onKeyDown = (e: KeyboardEvent) => {
             const target = e.target as HTMLElement;
-            if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) {
+            if (e.isComposing || e.keyCode === 229 ||
+                (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable))) {
                 return;
             }
             if (e.key === "Enter" || e.code === "Enter" || e.code === "NumpadEnter") {
-                if (sel.compatCanSubmit && !directDelete && !sel.undo.busy && sel.notice !== "protected") {
+                if (sel.compatCanSubmit && !directDelete && !sel.undo.busy && sel.notice !== "protected" &&
+                    !needsPartialUndoConfirmation) {
                     e.preventDefault();
                     e.stopPropagation();
                     if (!e.repeat) {
@@ -647,7 +655,7 @@ export function MarqueeFooter(props: {
         };
         window.addEventListener("keydown", onKeyDown, true);
         return () => window.removeEventListener("keydown", onKeyDown, true);
-    }, [active, hasPending, sel.dragging, modalOpen, sel.compatCanSubmit, directDelete, sel.undo.busy, sel.notice]);
+    }, [active, hasPending, sel.dragging, modalOpen, sel.compatCanSubmit, directDelete, sel.undo.busy, sel.notice, needsPartialUndoConfirmation]);
 
     if (!active) {
         const showIdleUndo =
@@ -748,6 +756,9 @@ export function MarqueeFooter(props: {
                 : reason === "cancelled" ? t("MarqueeDelete.RoadFacilityCancelled", "Stopped by the player.") : "";
             return <div className={styles.infoHintBanner}><span>{status ? `${status} ${summary}` : summary}</span></div>;
         }
+        if (sel.notice === "rectangle_too_small") {
+            return <div className={styles.infoHintBanner}>{t("MarqueeDelete.RectangleTooSmall", "Drag a wider rectangle on the map.")}</div>;
+        }
         if (sel.notice === "protected") {
             return <div className={styles.importantWarnBanner}>{t("MarqueeDelete.SelectionProtected", "This selection would remove a protected object. Adjust the area or filters.")}</div>;
         }
@@ -764,8 +775,12 @@ export function MarqueeFooter(props: {
         if (sel.notice === "deletion_blocked_compat") {
             return <div className={styles.importantWarnBanner}>{t("MarqueeDelete.DeletionBlockedCompat", isZh ? "当前游戏构建未验证，拆除不可用。" : "This game build is not verified; demolition is unavailable.")}</div>;
         }
-        if (sel.notice === "undo_capture_limit") {
-            return <div className={styles.importantWarnBanner}>{t("MarqueeDelete.DeletionUndoCaptureLimit", "This selection exceeds the undo snapshot limit. Reduce the area or split the demolition into smaller selections.")}</div>;
+        if (needsPartialUndoConfirmation) {
+            return (
+                <div className={styles.importantWarnBanner}>
+                    {t("MarqueeDelete.DeletionUndoCaptureLimit", "This selection exceeds the 8,000-record undo limit. Continuing removes the full selection and records only part of it for undo.")}
+                </div>
+            );
         }
         if (sel.notice === "deletion_observe_timeout") {
             return <div className={styles.importantWarnBanner}>{t("MarqueeDelete.DeletionObserveTimeout", isZh ? "等待拆除结果超时，已暂停后续提交。已提交的命令仍可能执行，请检查后再继续。" : "Timed out waiting for demolition results; further submissions are paused.")}</div>;
@@ -892,9 +907,11 @@ export function MarqueeFooter(props: {
                                     className={styles.continueDeleteBtn}
                                     disabled={sel.undo.busy}
                                     focusKey={focusDisabledKey}
-                                    onSelect={continueInterruptedDeletion}
+                                    onSelect={needsRemainingReview ? reviewInterruptedDeletion : continueInterruptedDeletion}
                                 >
-                                    {t("MarqueeDelete.ContinueInterruptedBtn", "Delete Now ({0})").replace("{0}", String(sel.interruptedDeletionCount))}
+                                    {needsRemainingReview
+                                        ? t("MarqueeDelete.ReviewRemainingBtn", "Review remaining")
+                                        : t("MarqueeDelete.ContinueInterruptedBtn", "Delete Now ({0})").replace("{0}", String(sel.interruptedDeletionCount))}
                                 </Button>
                             )}
                             <Button
@@ -1129,6 +1146,12 @@ export function MarqueeFooter(props: {
                                         {sel.compatTier === "preview_only"
                                             ? t("MarqueeDelete.PreviewOnlyNotice", "Preview only (Target game version pending verification)")
                                             : t("MarqueeDelete.CompatUnavailableNotice", "Deletion unavailable in this build")}
+                                    </Button>
+                                ) : needsPartialUndoConfirmation ? (
+                                    <Button variant="flat" focusKey={focusDisabledKey} className={styles.confirmBtn}
+                                        disabled={!Number.isSafeInteger(partialUndoRevision)}
+                                        onSelect={() => confirmPartialUndoDelete(partialUndoRevision)}>
+                                        {t("MarqueeDelete.ConfirmPartialUndoBtn", "Delete with partial undo")} ({sel.count})
                                     </Button>
                                 ) : (
                                     <div className={styles.primaryConfirmGroup}>

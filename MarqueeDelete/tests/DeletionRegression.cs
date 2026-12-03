@@ -50,10 +50,10 @@ namespace Unity.Entities
     }
 }
 namespace Game.Common { public struct Deleted {} public struct Updated {} public struct Applied {} public struct Created {} public struct Owner { public Entity m_Owner; } }
-namespace Game.Net { public struct Node {} public struct Edge { public Entity m_Start, m_End; } public struct ConnectedEdge { public Entity m_Edge; } public struct SubNet { public Entity m_SubNet; } public struct SubLane { public Entity m_SubLane; } }
-namespace Game.Objects { public struct Moving {} public struct Attached { public Entity m_Parent; } public struct SubObject { public Entity m_SubObject; } }
+namespace Game.Net { public struct Node {} public struct Lane {} public struct Edge { public Entity m_Start, m_End; } public struct ConnectedEdge { public Entity m_Edge; } public struct SubNet { public Entity m_SubNet; } public struct SubLane { public Entity m_SubLane; } public struct OutsideConnection {} }
+namespace Game.Objects { public struct Moving {} public struct Secondary {} public struct Attached { public Entity m_Parent; } public struct SubObject { public Entity m_SubObject; } public struct OutsideConnection {} public struct ElectricityOutsideConnection {} public struct WaterPipeOutsideConnection {} }
 namespace Game.Areas { public struct Area {} public struct SubArea { public Entity m_Area; } }
-namespace Game.Buildings { public struct InstalledUpgrade { public Entity m_Upgrade; } }
+namespace Game.Buildings { public struct Building {} public struct ServiceUpgrade {} public struct Extension {} public struct InstalledUpgrade { public Entity m_Upgrade; } }
 namespace Game.Routes { public struct SubRoute { public Entity m_Route; } public struct Route {} }
 namespace Game.Creatures { public struct Creature {} }
 namespace Game.Vehicles { public struct Vehicle {} public struct OwnedVehicle { public Entity m_Vehicle; } public struct Controller { public Entity m_Controller; } public struct LayoutElement { public Entity m_Vehicle; } }
@@ -76,6 +76,156 @@ class DeletionRegression
 {
     static int checks;
     static void Check(bool ok, string message) { if (!ok) throw new Exception(message); checks++; }
+    private static void TestRegeneratedRoadLanes()
+    {
+        var em = new EntityManager();
+        Entity road = em.Make(1);
+        Entity oldLane = em.Make(2);
+        Entity newLane = em.Make(3);
+        Entity otherRoad = em.Make(4);
+        em.Set(road, new Edge());
+        em.Set(otherRoad, new Edge());
+        em.Set(oldLane, new Lane());
+        em.Set(oldLane, new Owner { m_Owner = road });
+        em.Buffer(road, new SubLane { m_SubLane = oldLane });
+        DeletionPlan approved = Cascade.Plan(em, new[] { road });
+
+        em.Set(oldLane, new Deleted());
+        em.Set(newLane, new Lane());
+        em.Set(newLane, new Owner { m_Owner = road });
+        em.Buffer(road, new SubLane { m_SubLane = newLane });
+        DeletionPlan rebuilt = Cascade.Plan(em, new[] { road });
+        Check(rebuilt.Submitted.Contains(newLane) && !rebuilt.Submitted.Contains(oldLane),
+            "Demolition still submits the actual live lane after the rebuild");
+        Check(!rebuilt.ExpandsConfirmation(approved),
+            "Replacing a generated lane on an approved road must not pause a later deletion batch");
+        Check(!rebuilt.ChangesConfirmation(approved),
+            "Replacing a generated lane alone must not invalidate the preview");
+
+        Check(Cascade.Plan(em, new[] { road, newLane }).ExpandsConfirmation(approved),
+            "A lane submitted as a new independent target still requires approval");
+        em.Set(newLane, new Owner { m_Owner = otherRoad });
+        Check(Cascade.Plan(em, new[] { road }).ExpandsConfirmation(approved),
+            "A buffer entry pointing to a lane owned by another road still requires review");
+        em.Set(newLane, new Owner { m_Owner = road });
+        Entity newSubNet = em.Make(5);
+        em.Set(newSubNet, new Edge());
+        em.Buffer(road, new SubNet { m_SubNet = newSubNet });
+        Check(Cascade.Plan(em, new[] { road }).ExpandsConfirmation(approved),
+            "A new subnetwork under an approved road still requires review");
+        Check(Cascade.Plan(em, new[] { road, otherRoad }).ExpandsConfirmation(approved),
+            "A new road remains outside the approved deletion");
+    }
+
+    private static void TestRegeneratedRoadObjects()
+    {
+        var em = new EntityManager();
+        Entity road = em.Make(1);
+        Entity oldSign = em.Make(2);
+        Entity newSign = em.Make(3);
+        Entity otherRoad = em.Make(4);
+        em.Set(road, new Edge());
+        em.Set(otherRoad, new Edge());
+        em.Set(oldSign, new Game.Objects.Secondary());
+        em.Set(oldSign, new Owner { m_Owner = road });
+        em.Buffer(road, new Game.Objects.SubObject { m_SubObject = oldSign });
+        DeletionPlan approved = Cascade.Plan(em, new[] { road });
+
+        em.Set(oldSign, new Deleted());
+        em.Set(newSign, new Game.Objects.Secondary());
+        em.Set(newSign, new Owner { m_Owner = road });
+        em.Buffer(road, new Game.Objects.SubObject { m_SubObject = newSign });
+        DeletionPlan regenerated = Cascade.Plan(em, new[] { road });
+        Check(regenerated.Submitted.Contains(newSign), "The regenerated road sign is still scheduled for cleanup");
+        Check(!regenerated.ExpandsConfirmation(approved),
+            "A road reconstructing its own generated sign must not stop the next batch");
+        Check(!regenerated.ChangesConfirmation(approved),
+            "Reusing the same approved road after generated lights or signs change does not require confirmation again");
+
+        Check(Cascade.Plan(em, new[] { road, newSign }).ExpandsConfirmation(approved),
+            "A sign selected as an independent new target still requires confirmation");
+        em.Set(newSign, new Owner { m_Owner = otherRoad });
+        Check(Cascade.Plan(em, new[] { road }).ExpandsConfirmation(approved),
+            "A generated object with a different owner is not covered by the road's approval");
+
+        Entity customProp = em.Make(5);
+        em.Set(customProp, new Owner { m_Owner = road });
+        em.Buffer(road, new Game.Objects.SubObject { m_SubObject = customProp });
+        Check(Cascade.Plan(em, new[] { road }).ExpandsConfirmation(approved),
+            "An ordinary newly attached prop still requires review");
+    }
+
+    private static void TestRegeneratedBuildingSubObjects()
+    {
+        var em = new EntityManager();
+        Entity building = em.Make(100);
+        Entity otherBuilding = em.Make(101);
+        Entity oldBrandSign = em.Make(102);
+        Entity newBrandSign = em.Make(103);
+        Entity nestedProp = em.Make(104);
+        Entity nestedLane = em.Make(105);
+        em.Set(building, new Game.Buildings.Building());
+        em.Set(otherBuilding, new Game.Buildings.Building());
+        em.Set(oldBrandSign, new Owner { m_Owner = building });
+        em.Buffer(building, new Game.Objects.SubObject { m_SubObject = oldBrandSign });
+        DeletionPlan approved = Cascade.Plan(em, new[] { building });
+
+        // Simulate SubObjectSystem replacing a non-Secondary building sub-object (e.g. company sign /
+        // renter prop) with a new entity and nested generated child + lane between batches.
+        em.Set(oldBrandSign, new Deleted());
+        em.Set(newBrandSign, new Owner { m_Owner = building });
+        em.Set(nestedProp, new Owner { m_Owner = newBrandSign });
+        em.Set(nestedLane, new Lane());
+        em.Set(nestedLane, new Owner { m_Owner = nestedProp });
+        em.Buffer(newBrandSign, new Game.Objects.SubObject { m_SubObject = nestedProp });
+        em.Buffer(nestedProp, new SubLane { m_SubLane = nestedLane });
+        em.Buffer(building, new Game.Objects.SubObject { m_SubObject = newBrandSign });
+
+        DeletionPlan regenerated = Cascade.Plan(em, new[] { building });
+        Check(regenerated.Submitted.Contains(newBrandSign) &&
+              regenerated.Submitted.Contains(nestedProp) &&
+              regenerated.Submitted.Contains(nestedLane),
+            "Regenerated building sub-object and nested generated children are still scheduled for demolition");
+        Check(!regenerated.ExpandsConfirmation(approved),
+            "Building regenerating its own non-Secondary sub-object must not defer the batch for review");
+        Check(!regenerated.ChangesConfirmation(approved),
+            "Replacing a building's own generated sub-object must not invalidate the preview");
+
+        Check(Cascade.Plan(em, new[] { building, newBrandSign }).ExpandsConfirmation(approved),
+            "Selecting the regenerated building sub-object as an independent root still requires approval");
+        em.Set(newBrandSign, new Owner { m_Owner = otherBuilding });
+        Check(Cascade.Plan(em, new[] { building }).ExpandsConfirmation(approved),
+            "A building sub-object owned by a different unapproved building still requires review");
+        em.Set(newBrandSign, new Owner { m_Owner = building });
+
+        Entity newUpgrade = em.Make(106);
+        em.Set(newUpgrade, new Game.Buildings.ServiceUpgrade());
+        em.Set(newUpgrade, new Owner { m_Owner = building });
+        em.Buffer(building,
+            new Game.Objects.SubObject { m_SubObject = newBrandSign },
+            new Game.Objects.SubObject { m_SubObject = newUpgrade });
+        Check(Cascade.Plan(em, new[] { building }).ExpandsConfirmation(approved),
+            "A new ServiceUpgrade sub-object under an approved building still requires review");
+
+        Entity newSubBuilding = em.Make(107);
+        em.Set(newSubBuilding, new Game.Buildings.Building());
+        em.Set(newSubBuilding, new Owner { m_Owner = building });
+        em.Buffer(building,
+            new Game.Objects.SubObject { m_SubObject = newBrandSign },
+            new Game.Objects.SubObject { m_SubObject = newSubBuilding });
+        Check(Cascade.Plan(em, new[] { building }).ExpandsConfirmation(approved),
+            "A new nested Building sub-object under an approved building still requires review");
+
+        Entity newUnique = em.Make(108);
+        em.Set(newUnique, new Game.Objects.UniqueObject());
+        em.Set(newUnique, new Owner { m_Owner = building });
+        em.Buffer(building,
+            new Game.Objects.SubObject { m_SubObject = newBrandSign },
+            new Game.Objects.SubObject { m_SubObject = newUnique });
+        Check(Cascade.Plan(em, new[] { building }).ExpandsConfirmation(approved),
+            "A new UniqueObject sub-object under an approved building still requires review");
+    }
+
     static void Main()
     {
         var em = new EntityManager();
@@ -498,6 +648,12 @@ class DeletionRegression
         Check(freshUnitCount == 4 && freshNodeCount == 2, "A pause before the first batch keeps every recorded target");
 
         // --- Stage B2: the batch window follows measured time, not a fixed interval ---
+        Check(BatchWindowPolicy.NarrowCandidate(8, exceedsImpact: false, needsReview: true) == 4,
+            "An unsafe candidate is narrowed so unrelated approved targets need not wait for review");
+        Check(BatchWindowPolicy.NarrowCandidate(1, exceedsImpact: false, needsReview: true) == 1,
+            "An isolated unsafe target is retained for review");
+        Check(BatchWindowPolicy.NarrowCandidate(8, exceedsImpact: false, needsReview: false) == 8,
+            "Approved targets run as the full planned batch");
         Check(BatchWindowPolicy.NextLength(128, 32, 16, 8) == 16, "A batch that took twice the budget is halved");
         Check(BatchWindowPolicy.NextLength(128, 32, 4, 8) == 64, "A batch that took half the budget doubles");
         Check(BatchWindowPolicy.NextLength(128, 32, 9, 8) == 32, "A measurement near the budget keeps the length steady");
@@ -689,20 +845,23 @@ class DeletionRegression
             "A verdict miss must not fall back to reading the junction after earlier batches landed");
 
         string emitRecordBody = MethodBody(undoSourceForVerdicts, "private bool EmitNetRecord(", 10000);
-        Check(emitRecordBody.Contains("out Entity submittedStart,") &&
-              emitRecordBody.Contains("submittedStart = startEntity;") &&
-              emitRecordBody.Contains("submittedEnd = endEntity;"),
-            "Emitting a segment reports the endpoints it actually submitted");
+        Check(emitRecordBody.Contains("out NetCourse submitted,") &&
+              emitRecordBody.Contains("ecb.AddComponent(carrier, course);") &&
+              emitRecordBody.Contains("submitted = course;"),
+            "Emitting a segment returns the exact course queued for creation");
         Check(verdictStepBody.Contains("snap.EmittedNets.Add(new EmittedNet") &&
-              verdictStepBody.Contains("snap.EmittedNetIndices.Add(op.NetIndex);"),
-            "An emitted segment is remembered with its submitted endpoints and its index");
+              verdictStepBody.Contains("snap.EmittedNetIndices.Add(op.NetIndex);") &&
+              verdictStepBody.Contains("Length = submitted.m_Length,") &&
+              verdictStepBody.Contains("SubmittedStart = submitted.m_StartPosition.m_Entity,") &&
+              verdictStepBody.Contains("SubmittedEnd = submitted.m_EndPosition.m_Entity,"),
+            "An emitted segment is remembered with its submitted length, endpoints, and index");
         Check(undoSourceForVerdicts.Contains("private struct EmittedNet") &&
               undoSourceForVerdicts.Contains("public Entity SubmittedStart;") &&
               undoSourceForVerdicts.Contains("public Entity SubmittedEnd;"),
             "The emitted record keeps the submitted endpoints, not the recorded junctions");
         Check(undoSourceForVerdicts.Contains("Entity known = startUnknown ? emitted.SubmittedEnd : emitted.SubmittedStart;") &&
               undoSourceForVerdicts.Contains("TryReadJunctionPosition(em, farEnd, out float3 position)") &&
-              undoSourceForVerdicts.Contains("Distance3(position, recordedFarEnd) <= RecordedNodeDriftTolerance"),
+              undoSourceForVerdicts.Contains("Distance3(position, submittedFarEnd) <= RecordedNodeDriftTolerance"),
             "A dead-end rebuild requires the submitted endpoint and a compatible position for the other end");
         int liveCheck = emitRecordBody.IndexOf("LiveNetLinksIntact(em, rec, startEntity, endEntity, snapshot)", StringComparison.Ordinal);
         int creation = emitRecordBody.IndexOf("Entity carrier = CreateUndoCarrier(ecb);", StringComparison.Ordinal);
@@ -719,12 +878,12 @@ class DeletionRegression
         int cacheRead = missBody.IndexOf("snap.Verdicts.TryGet(netIndex", StringComparison.Ordinal);
         Check(positionCheck >= 0 && cacheRead > positionCheck,
             "A resumed batch re-checks both junction positions before it reads the cached verdicts");
-        Check(undoSourceForVerdicts.Contains("public float3 RecordedStartPos;") &&
-              undoSourceForVerdicts.Contains("public float3 RecordedEndPos;"),
-            "The emitted record keeps the geometry of the segment it submitted for");
-        Check(verdictStepBody.Contains("RecordedStartPos = op.Net.StartPos,") &&
-              verdictStepBody.Contains("RecordedEndPos = op.Net.EndPos,"),
-            "An emitted segment records where it stood when it was captured");
+        Check(undoSourceForVerdicts.Contains("public float3 SubmittedStartPos;") &&
+              undoSourceForVerdicts.Contains("public float3 SubmittedEndPos;"),
+            "The emitted record can recognize an edge whose endpoints were created by playback");
+        Check(verdictStepBody.Contains("SubmittedStartPos = submitted.m_StartPosition.m_Position,") &&
+              verdictStepBody.Contains("SubmittedEndPos = submitted.m_EndPosition.m_Position,"),
+            "The emitted record keeps the endpoint positions actually submitted");
         string claimBody = MethodBody(undoSourceForVerdicts, "private static void ClaimEmittedEdges(", 5000);
         Check(claimBody.Contains("candidates.Sort(CompareCandidates);") &&
               claimBody.Contains("claims[candidate.Record] = candidate.Edge;"),
@@ -735,13 +894,13 @@ class DeletionRegression
         Check(compareBody.Contains("if (a.Tier != b.Tier) return a.Tier < b.Tier ? -1 : 1;") &&
               compareBody.Contains("if (a.Record != b.Record)"),
             "Strict matches are awarded before loose ones, and never by the order segments were walked");
-        Check(undoSourceForVerdicts.Contains("return EdgeMeetsRecordedGeometry(em, shape, emitted) ? 3 : 0;"),
+        Check(undoSourceForVerdicts.Contains("return EdgeMeetsSubmittedEndpoints(em, shape, emitted) ? 3 : 0;"),
             "The geometry case is the loosest tier, so it cannot take a claim an exact match needed");
-        string geometryBody = MethodBody(undoSourceForVerdicts, "private static bool EdgeMeetsRecordedGeometry(", 2000);
-        Check(geometryBody.Contains("Distance3(start, emitted.RecordedStartPos) <= tolerance &&") &&
-              geometryBody.Contains("Distance3(end, emitted.RecordedEndPos) <= tolerance;") &&
+        string geometryBody = MethodBody(undoSourceForVerdicts, "private static bool EdgeMeetsSubmittedEndpoints(", 2000);
+        Check(geometryBody.Contains("Distance3(start, emitted.SubmittedStartPos) <= tolerance &&") &&
+              geometryBody.Contains("Distance3(end, emitted.SubmittedEndPos) <= tolerance;") &&
               geometryBody.Contains("bool reverse = "),
-            "Both ends must stand where the recorded segment stood, in either direction");
+            "Both ends must match the submitted positions, in either direction");
         Check(undoSourceForVerdicts.Contains("float dy = a.y - b.y;"),
             "The geometry distance includes height, so a stacked junction is somewhere else");
         string trimBody = MethodBody(undoSourceForVerdicts, "private static Entity[] WithoutClaimed(", 2400);
@@ -943,23 +1102,34 @@ class DeletionRegression
             "The observation-timeout text exists in both languages");
         Check(CountOccurrences(localizationSource, "MarqueeDelete.DeletionBlockedCompat") == 2,
             "The compatibility-refusal text exists in both languages");
-        int confirmGate = MethodBody(toolSource, "private void SubmitConfirmedDeletion(", 3000).IndexOf("CanSubmitDeletionNow", StringComparison.Ordinal);
-        int confirmClear = MethodBody(toolSource, "private void SubmitConfirmedDeletion(", 3000).IndexOf("SetPending(null)", StringComparison.Ordinal);
-        Check(confirmGate >= 0 && confirmClear > confirmGate,
-            "A refused confirmation keeps the preview because the gate is checked before the state is cleared");
+        string confirmBody = MethodBody(toolSource, "private void SubmitConfirmedDeletion(", 4000);
+        string executeBody = MethodBody(toolSource, "private void ExecuteDeletion(", 5400);
+        int confirmGate = confirmBody.IndexOf("CanSubmitDeletionNow", StringComparison.Ordinal);
+        Check(confirmGate >= 0 && confirmBody.IndexOf("ExecuteDeletion(", StringComparison.Ordinal) > confirmGate,
+            "Confirmation checks compatibility before handing the plan to execution");
+        int execGate = executeBody.IndexOf("CanSubmitDeletionNow", StringComparison.Ordinal);
+        int execClear = executeBody.IndexOf("if (reviewingInterrupted) m_InterruptedDeletion = null", StringComparison.Ordinal);
+        Check(execGate >= 0 && execClear > execGate,
+            "A compatibility refusal preserves the review and the interrupted record");
+        Check(confirmBody.Contains("retainIfEmpty: true, interruptedReview: reviewing") &&
+              MethodBody(toolSource, "private void SetPending(", 1800).Contains("if (interruptedReview) m_InterruptedReview = m_PendingResult;"),
+            "A refused or filtered preview keeps its review identity and saved boundary");
 
-        string confirmBody = MethodBody(toolSource, "private void SubmitConfirmedDeletion(", 3000);
-        Check(confirmBody.IndexOf("m_InterruptedDeletion = null", StringComparison.Ordinal) >
-              confirmBody.IndexOf("CanSubmitDeletionNow", StringComparison.Ordinal),
-            "The interrupted record survives a refusal because it is cleared only after the gate passes");
-        Check(confirmBody.Contains("m_InterruptedReview = m_PendingResult"),
-            "A refused review keeps its identity by pointing the review marker at the pending result");
-
-        string autoBody = MethodBody(toolSource, "private bool InitializePendingFromShape(", 3000);
+        string autoBody = MethodBody(toolSource, "private bool InitializePendingFromShape(", 4000);
         Check(autoBody.IndexOf("CanSubmitDeletionNow", StringComparison.Ordinal) >= 0 &&
-              autoBody.IndexOf("CanSubmitDeletionNow", StringComparison.Ordinal) <
-              autoBody.IndexOf("SetPending(null)", StringComparison.Ordinal),
-            "The automatic-delete path checks the gate before it clears the freshly drawn selection");
+              autoBody.IndexOf("ExecuteDeletion(finalResult)", StringComparison.Ordinal) >
+              autoBody.IndexOf("CanSubmitDeletionNow", StringComparison.Ordinal),
+            "Automatic deletion follows the same gate and execution flow as explicit confirmation");
+
+        int capacityGate = executeBody.IndexOf("if (partialUndo && !allowPartialUndo)", StringComparison.Ordinal);
+        Check(capacityGate > execGate && execClear > capacityGate &&
+              executeBody.IndexOf("m_BatchedDeletion = result", StringComparison.Ordinal) > execClear,
+            "An oversized undo warning preserves the preview and queues nothing before explicit consent");
+        string partialConfirm = MethodBody(toolSource, "public bool ConfirmPartialUndoDeletion(", 1100);
+        Check(partialConfirm.Contains("m_PartialUndoRevision != selectionRevision") &&
+              partialConfirm.Contains("QueueDeletion(m_PartialUndoSkipRevalidation, allowPartialUndo: true)") &&
+              MethodBody(toolSource, "public bool ConfirmPendingDeletion(bool", 1200).Contains("m_PartialUndoRevision.HasValue"),
+            "Partial undo is bound to the exact preview and cannot be accepted through ordinary confirmation");
 
         Check(toolSource.Contains("DeletionGate.TryClaimSubmit") && toolSource.Contains("DeletionGate.TryClaimRebuild"),
             "Both write gates run through the predicate the offline regression executes");
@@ -1089,12 +1259,16 @@ class DeletionRegression
         string continueBody = MethodBody(toolSource, "public void ContinueInterruptedDeletion(", 3600);
         Check(continueBody.Contains("HasNewImportantBuilding(result, interrupted.Approved)"),
             "Immediate interrupted continue still guards against newly entered important buildings");
-        Check(continueBody.Contains("selectionUnderground: interrupted.Underground") &&
-              MethodBody(toolSource, "private void ExecuteDeletion(", 4400)
-                  .Contains("m_BatchedDeletionUnderground = selectionUnderground ?? m_Underground;") &&
-              CountOccurrences(MethodBody(toolSource, "private void SubmitDeletionBatch(", 8000),
+        Check(continueBody.Contains("QueueDeletion(skipRevalidation)") &&
+              continueBody.Contains("interruptedReview: true") &&
+              confirmBody.Contains("? m_InterruptedDeletion.Underground") &&
+              executeBody.Contains("m_BatchedDeletionUnderground = selectionUnderground ?? m_Underground;") &&
+              CountOccurrences(MethodBody(toolSource, "private void SubmitDeletionBatch(", 9000),
                   "filter, safety, m_BatchedDeletionUnderground") == 2,
-            "Continuing in the other view keeps the interrupted selection layer for every batch");
+            "Resuming queues work in ToolUpdate and keeps the interrupted layer in every batch");
+        Check(MethodBody(toolSource, "public void ReevaluatePending(", 3650)
+                  .Contains("RevalidateInterrupted(m_InterruptedDeletion, m_InterruptedReview)"),
+            "Changing filters revalidates the saved review instead of dropping it or recollecting the whole marquee");
         string submitConfirmBody = MethodBody(toolSource, "private void SubmitConfirmedDeletion(", 3400);
         Check(submitConfirmBody.Contains("bool hasNewImportant = HasNewImportantBuilding(current, reviewed);") &&
               submitConfirmBody.Contains("bool needsReview = planNeedsReview || hasNewImportant;"),
@@ -1102,19 +1276,19 @@ class DeletionRegression
         string discardBody = MethodBody(toolSource, "public void DiscardInterruptedDeletion(", 600);
         Check(discardBody.Contains("\"deletion_observe_timeout\""),
             "Discarding an interrupted deletion also clears observe timeout notices");
-        string finishBatchesBody = MethodBody(toolSource, "private void FinishDeletionBatches(", 850);
+        string finishBatchesBody = MethodBody(toolSource, "private void FinishDeletionBatches(", 1050);
         int nullGuardAt = finishBatchesBody.IndexOf("if (m_PendingAuditLog != null)", StringComparison.Ordinal);
         int stateAssignAt = finishBatchesBody.IndexOf("m_PendingAuditLog.State = state;", StringComparison.Ordinal);
         Check(nullGuardAt >= 0 && stateAssignAt > nullGuardAt,
             "FinishDeletionBatches keeps all m_PendingAuditLog mutations inside null guard");
         Check(toolSource.Contains("m_TaskSkipBatchRevalidation") && toolSource.Contains("SkipBatchRevalidation"),
             "Batch loop honours the skip-review direct-delete option while preserving protected-object checks");
-        Check(MethodBody(toolSource, "private void SetPending(", 1200).Contains("ClearNonAlertFinishedNotice()"),
+        Check(MethodBody(toolSource, "private void SetPending(", 1700).Contains("ClearNonAlertFinishedNotice()"),
             "Entering a new pending selection clears stale non-alert undo finished notices");
         string tickUndoBody = MethodBody(toolSource, "public void TickUndo(", 1600);
         Check(tickUndoBody.Contains("m_UndoRefreshDelayFrames") && tickUndoBody.Contains("FlushUndoConnectionRefresh("),
             "TickUndo drives post-restore connection refresh every frame even when MarqueeDelete tool is inactive");
-        string flushBody = MethodBody(toolSource, "private void FlushUndoConnectionRefresh(", 24000);
+        string flushBody = MethodBody(toolSource, "private void FlushUndoConnectionRefresh(", 27000);
         string markBldBody = MethodBody(toolSource, "private void MarkBuildingGraphUpdated(", 4500);
         string refreshStreetsBody = MethodBody(toolSource, "private int MarkAdjacentStandaloneStreetsUpdated(", 12000);
         Check(flushBody.Contains("MarkAdjacentStandaloneStreetsUpdated(") &&
@@ -1122,6 +1296,12 @@ class DeletionRegression
               markBldBody.Contains("!IsOwnedInternalNet(subNet)") &&
               refreshStreetsBody.Contains("UndoRefreshLogic.IsLocalConnectMatch("),
             "FlushUndoConnectionRefresh marks adjacent external streets and LocalConnect SubNet nodes Updated without mutating ConnectedNode or internal SubNet edges");
+        Check(flushBody.Contains("MatchSubmittedUndoNets(edge, c, roadBounds,") &&
+              flushBody.Contains("restoredRoadCurves.Add(new RestoredRoadCurve { Curve = c, Bounds = roadBounds });") &&
+              flushBody.Contains("matchedRestored || matchedRoadNeighbor") &&
+              flushBody.Contains("m_UndoObservationPassesRemaining") &&
+              flushBody.Contains("target.ExpectsRoad(EntityManager)"),
+            "Observed undo road segments reconnect adjacent buildings, and missing required roads keep their follow-up");
         string accessRefreshBody = MethodBody(toolSource, "private bool RefreshRestoredBuildingAccess(", 2600);
         Check(tickUndoBody.Contains("RefreshRestoredBuildingAccess(barrier)") &&
               flushBody.Contains("m_UndoAccessRefreshBuildings[entity]") &&
@@ -1129,7 +1309,8 @@ class DeletionRegression
               !accessRefreshBody.Contains("ConnectedNode"),
             "Restored buildings and vehicle spawns receive a separate update after street refresh");
         string preloadBody = MethodBody(toolSource, "protected override void OnGamePreload(", 1200);
-        Check(preloadBody.Contains("m_UndoRefreshDelayFrames = 0;") && preloadBody.Contains("m_UndoRefreshBuildingTargets.Clear()"),
+        Check(preloadBody.Contains("m_UndoRefreshDelayFrames = 0;") && preloadBody.Contains("m_UndoRefreshBuildingTargets.Clear()") &&
+              preloadBody.Contains("m_UndoRefreshNets.Clear()"),
             "OnGamePreload clears pending post-restore connection refresh state across save loads");
         string logPathBody = MethodBody(toolSource, "private static string[] GetLogCandidatePaths(", 1200);
         Check(logPathBody.Contains("MarqueeDelete.status.log") && MethodBody(toolSource, "internal static void AppendStatusLine(", 2000).Contains("MaxStatusLogBytes"),
@@ -1262,6 +1443,24 @@ class DeletionRegression
               preRejectBody.Contains("HasComponent<Unspawned>(item)") &&
               !MethodBody(preRejectBody, "if (!isNetTree && !isBuilding)", 600).Contains("ContainsPoint"),
             "Decals and large props skip premature center-point rejection and use ObjectGeometryData bounds oriented rect intersection");
+
+        string liveTargetBody = MethodBody(toolSource, "private bool IsLiveDeletionTarget(", 1000);
+        Check(liveTargetBody.Contains("HasComponent<PrefabRef>(entity)") &&
+              liveTargetBody.Contains("HasComponent<Game.Objects.Object>(entity)") &&
+              liveTargetBody.Contains("HasComponent<Game.Vehicles.Vehicle>(entity)"),
+            "IsLiveDeletionTarget excludes empty ICleanupComponentData zombie shells left after DestroyEntity");
+
+        TestRegeneratedRoadLanes();
+        TestRegeneratedRoadObjects();
+        TestRegeneratedBuildingSubObjects();
+
+        string fullRefreshStreetsBody = MethodBody(toolSource, "private int MarkAdjacentStandaloneStreetsUpdated(", 14500);
+        string fullAccessRefreshBody = MethodBody(toolSource, "private bool RefreshRestoredBuildingAccess(", 3200);
+        Check(fullAccessRefreshBody.Contains("MarkBuildingInternalSubNetEdgesUpdated(") &&
+              fullAccessRefreshBody.Contains("TryReconnectWarnedBuildingLocalConnects(") &&
+              !markBldBody.Contains("HasComponent<Game.Buildings.Building>(subObj)") &&
+              fullRefreshStreetsBody.Contains("UndoRefreshLogic.IsRestoredBuildingPathwayCandidate("),
+            "Two-phase post-undo refresh updates owned internal SubNet edges in a node-free pass, traverses sub-buildings, and includes pedestrian pathways");
 
         Console.WriteLine($"Deletion regression: {checks} passed (offline stand-ins; in-game playback still requires validation).");
     }

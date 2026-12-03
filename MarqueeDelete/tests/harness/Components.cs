@@ -219,6 +219,9 @@ namespace Game.Prefabs
     public struct NetData : IComponentData { }
     public struct NetGeometryData : IComponentData { public Game.Net.GeometryFlags m_Flags; }
     public struct ObjectData : IComponentData { public EntityArchetype m_Archetype; }
+    [Flags]
+    public enum BuildingFlags { RequireRoad = 1 }
+    public struct BuildingData : IComponentData { public BuildingFlags m_Flags; }
     public struct AreaData : IComponentData { public EntityArchetype m_Archetype; }
 
     // Real CompositionFlags is a struct of flag groups, including nested General and Side flags.
@@ -313,6 +316,7 @@ namespace Game.Objects
     public struct Moving : IComponentData { public float3 m_Velocity; public float3 m_AngularVelocity; }
     public struct Attached : IComponentData { public Entity m_Parent; public Entity m_OldParent; public float m_CurvePosition; }
     public struct SubObject : IBufferElementData { public Entity m_SubObject; }
+    public struct Secondary : IComponentData {}
     public struct Signature : IComponentData { }
     public struct UniqueObject : IComponentData { }
     public struct OutsideConnection : IComponentData { }
@@ -491,6 +495,7 @@ namespace Game.Buildings
     public struct Building : IComponentData { public Entity m_RoadEdge; public float m_CurvePosition; public uint m_OptionMask; }
     public struct InstalledUpgrade : IBufferElementData { public Entity m_Upgrade; public uint m_OptionMask; }
     public struct ServiceUpgrade : IComponentData { }
+    public struct Extension : IComponentData { }
     public struct Signature : IComponentData { }
 }
 

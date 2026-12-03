@@ -74,6 +74,7 @@ namespace MarqueeDelete
         internal readonly HashSet<Entity> Neighbors;
         internal readonly HashSet<Entity> Affected;
         internal readonly HashSet<Entity> StructuralAffected;
+        private readonly Dictionary<Entity, Entity> m_GeneratedChildOwners;
 
         // NOTE: only the five-argument constructor is defined on purpose.
         // Convenience overloads that defaulted Roots to Submitted were removed: they made
@@ -85,27 +86,84 @@ namespace MarqueeDelete
             HashSet<Entity> submitted,
             HashSet<Entity> neighbors,
             HashSet<Entity> affected,
-            HashSet<Entity> structuralAffected)
+            HashSet<Entity> structuralAffected,
+            Dictionary<Entity, Entity> generatedChildOwners = null)
         {
             Roots = roots ?? submitted;
             Submitted = submitted;
             Neighbors = neighbors;
             Affected = affected;
             StructuralAffected = structuralAffected;
+            m_GeneratedChildOwners = generatedChildOwners;
         }
 
         internal bool Expands(DeletionPlan reviewed) =>
             !Submitted.IsSubsetOf(reviewed.Submitted) || !Affected.IsSubsetOf(reviewed.Affected);
 
         /// <summary>
-        /// Checks expansion ignoring runtime-volatile SubRoute / OwnedVehicle additions that occur
-        /// while the simulation is unpaused; structural sub-objects, lanes, nets, and upgrades still require review.
+        /// Checks expansion of the approved demolition. Lanes, native secondary road objects, and
+        /// building-owned generated sub-objects (e.g. company signs, renter props, utility fixtures)
+        /// stay under their approved owner when the game rebuilds them between batches.
         /// </summary>
         internal bool ExpandsConfirmation(DeletionPlan reviewed) =>
-            !Submitted.IsSubsetOf(reviewed.Submitted) || !StructuralAffected.IsSubsetOf(reviewed.StructuralAffected);
+            TryFindConfirmationExpansion(reviewed, out _);
+
+        internal bool TryFindConfirmationExpansion(DeletionPlan reviewed, out Entity target) =>
+            TryFindUnapprovedTarget(Submitted, reviewed.Submitted, reviewed, out target) ||
+            TryFindUnapprovedTarget(StructuralAffected, reviewed.StructuralAffected, reviewed, out target);
 
         internal bool ChangesConfirmation(DeletionPlan reviewed) =>
-            !Submitted.IsSubsetOf(reviewed.Submitted) || !StructuralAffected.SetEquals(reviewed.StructuralAffected);
+            ExpandsConfirmation(reviewed) ||
+            reviewed.TryFindUnapprovedTarget(reviewed.StructuralAffected, StructuralAffected, this, out _);
+
+        private bool TryFindUnapprovedTarget(
+            HashSet<Entity> current, HashSet<Entity> approved, DeletionPlan reviewed, out Entity target)
+        {
+            foreach (Entity entity in current)
+            {
+                if (approved.Contains(entity)) continue;
+
+                if (HasApprovedGeneratedOwner(entity, reviewed))
+                {
+                    continue;
+                }
+
+                target = entity;
+                return true;
+            }
+
+            target = Entity.Null;
+            return false;
+        }
+
+        private bool HasApprovedGeneratedOwner(Entity entity, DeletionPlan reviewed)
+        {
+            if (m_GeneratedChildOwners == null || Roots.Contains(entity)) return false;
+
+            Entity current = entity;
+            for (int depth = 0; depth < 8; depth++)
+            {
+                if (!m_GeneratedChildOwners.TryGetValue(current, out Entity owner) ||
+                    owner == Entity.Null || owner == current)
+                {
+                    return false;
+                }
+
+                if (Submitted.Contains(owner) && reviewed.Submitted.Contains(owner))
+                {
+                    return true;
+                }
+
+                if (Roots.Contains(owner))
+                {
+                    return false;
+                }
+
+                current = owner;
+            }
+
+            return false;
+        }
 
         /// <summary>
         /// Facilities this plan removes. Computed on demand by <see cref="Cascade.BuildUnits"/> so
@@ -320,7 +378,8 @@ namespace MarqueeDelete
             }
             foreach (Entity node in selectedNodes) toDelete.Remove(node);
 
-            var affected = EstimateAffected(em, toDelete, selectedNodes, out HashSet<Entity> structuralAffected);
+            var affected = EstimateAffected(em, toDelete, selectedNodes, out HashSet<Entity> structuralAffected,
+                out Dictionary<Entity, Entity> generatedChildOwners);
             var protectedNodes = new List<Entity>();
             for (int i = 0; i < selectedNodes.Count; i++)
             {
@@ -392,7 +451,7 @@ namespace MarqueeDelete
                 }
             }
 
-            return new DeletionPlan(toDelete, submitted, toUpdate, affected, structuralAffected);
+            return new DeletionPlan(toDelete, submitted, toUpdate, affected, structuralAffected, generatedChildOwners);
         }
 
         internal static List<Entity> GetApprovedNodes(EntityManager em, DeletionPlan approved)
@@ -563,8 +622,10 @@ namespace MarqueeDelete
             EntityManager em,
             HashSet<Entity> submitted,
             List<Entity> selectedNodes,
-            out HashSet<Entity> structuralAffected)
+            out HashSet<Entity> structuralAffected,
+            out Dictionary<Entity, Entity> generatedChildOwners)
         {
+            generatedChildOwners = null;
             var toDelete = new HashSet<Entity>(submitted);
             var nodeCandidates = new Dictionary<Entity, bool>(selectedNodes.Count);
             foreach (Entity node in selectedNodes) nodeCandidates.Add(node, true);
@@ -627,9 +688,23 @@ namespace MarqueeDelete
                 if (em.HasBuffer<SubObject>(current))
                 {
                     DynamicBuffer<SubObject> subObjects = em.GetBuffer<SubObject>(current, true);
+                    bool isNetworkOwner = isStructural &&
+                        (em.HasComponent<Edge>(current) || em.HasComponent<Game.Net.Node>(current));
+                    bool isBuildingOrGeneratedOwner = isStructural &&
+                        (em.HasComponent<Building>(current) || em.HasComponent<ServiceUpgrade>(current) ||
+                         em.HasComponent<Extension>(current) ||
+                         (generatedChildOwners != null && generatedChildOwners.ContainsKey(current)));
                     for (int i = 0; i < subObjects.Length; i++)
                     {
-                        EnqueueAffected(em, subObjects[i].m_SubObject, isStructural, toDelete, structuralAffected, queue);
+                        Entity child = subObjects[i].m_SubObject;
+                        EnqueueAffected(em, child, isStructural, toDelete, structuralAffected, queue);
+                        if (!toDelete.Contains(child)) continue;
+
+                        if ((isNetworkOwner && em.HasComponent<Secondary>(child)) ||
+                            (isBuildingOrGeneratedOwner && IsGeneratedBuildingSubObject(em, child)))
+                        {
+                            RecordGeneratedOwner(em, child, current, ref generatedChildOwners);
+                        }
                     }
                 }
 
@@ -647,7 +722,12 @@ namespace MarqueeDelete
                     DynamicBuffer<SubLane> subLanes = em.GetBuffer<SubLane>(current, true);
                     for (int i = 0; i < subLanes.Length; i++)
                     {
-                        EnqueueAffected(em, subLanes[i].m_SubLane, isStructural, toDelete, structuralAffected, queue);
+                        Entity lane = subLanes[i].m_SubLane;
+                        EnqueueAffected(em, lane, isStructural, toDelete, structuralAffected, queue);
+                        if (isStructural && toDelete.Contains(lane) && em.HasComponent<Lane>(lane))
+                        {
+                            RecordGeneratedOwner(em, lane, current, ref generatedChildOwners);
+                        }
                     }
                 }
 
@@ -704,6 +784,29 @@ namespace MarqueeDelete
                 }
             }
             return queue.Count > 0;
+        }
+
+        private static bool IsGeneratedBuildingSubObject(EntityManager em, Entity child) =>
+            !em.HasComponent<Edge>(child) &&
+            !em.HasComponent<Game.Net.Node>(child) &&
+            !em.HasComponent<Game.Areas.Area>(child) &&
+            !em.HasComponent<Building>(child) &&
+            !em.HasComponent<ServiceUpgrade>(child) &&
+            !em.HasComponent<Extension>(child) &&
+            !em.HasComponent<Game.Objects.UniqueObject>(child) &&
+            !em.HasComponent<Game.Objects.OutsideConnection>(child) &&
+            !em.HasComponent<Game.Net.OutsideConnection>(child) &&
+            !em.HasComponent<Game.Objects.ElectricityOutsideConnection>(child) &&
+            !em.HasComponent<Game.Objects.WaterPipeOutsideConnection>(child);
+
+        private static void RecordGeneratedOwner(EntityManager em, Entity child, Entity owner,
+            ref Dictionary<Entity, Entity> generatedChildOwners)
+        {
+            if (child != owner && em.HasComponent<Owner>(child) &&
+                em.GetComponentData<Owner>(child).m_Owner == owner)
+            {
+                (generatedChildOwners ??= new Dictionary<Entity, Entity>())[child] = owner;
+            }
         }
 
         private static void EnqueueAffected(

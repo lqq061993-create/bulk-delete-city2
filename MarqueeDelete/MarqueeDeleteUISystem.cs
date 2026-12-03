@@ -378,6 +378,7 @@ namespace MarqueeDelete
             AddBinding(new TriggerBinding(Group, "cycleSelectionMode", OnCycleSelectionMode));
             AddBinding(new TriggerBinding(Group, "confirm", OnConfirm));
             AddBinding(new TriggerBinding(Group, "confirmSkipReview", OnConfirmSkipReview));
+            AddBinding(new TriggerBinding<int>(Group, "confirmPartialUndo", OnConfirmPartialUndo));
             AddBinding(new TriggerBinding(Group, "clear", OnClear));
             AddBinding(new TriggerBinding(Group, "exit", OnExit));
             AddBinding(new TriggerBinding(Group, "confirmImportant", OnConfirmImportant));
@@ -1091,6 +1092,13 @@ namespace MarqueeDelete
             }
 
             m_Tool.ConfirmPendingDeletion(forceSkipRevalidation: true);
+            SyncBindings();
+        }
+
+        private void OnConfirmPartialUndo(int selectionRevision)
+        {
+            if (m_Tool == null || !m_Tool.IsToolActive) return;
+            m_Tool.ConfirmPartialUndoDeletion(selectionRevision);
             SyncBindings();
         }
 

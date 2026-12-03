@@ -47,6 +47,8 @@ namespace MarqueeDelete
         private readonly PresetViewLinkTracker m_PresetViewTracker = new PresetViewLinkTracker();
         private bool m_Underground;
         private Entity m_PressHitEntity;
+        private CoordXZ m_RectangleForwardXZ = new CoordXZ(0f, 1f);
+        private bool m_RectangleCameraAligned;
         private bool m_PolygonSnapActive;
         private bool m_PolygonVertexCapWarned;
         private bool m_LastClosedShapeInvalid;
@@ -72,6 +74,7 @@ namespace MarqueeDelete
         private SelectionResult m_QueuedDeletion;
         private SelectionResult m_BatchedDeletion;
         private List<SelectedEntityItem> m_DeletionItems;
+        private List<SelectedEntityItem> m_BlockedDeletionItems;
         private List<Entity> m_DeferredDeletionNodes;
         private List<Entity> m_BlockedDeletionNodes;
         private bool m_BatchedDeletionUnderground;
@@ -92,15 +95,21 @@ namespace MarqueeDelete
         private int m_LastBatchCostMs;
         private bool m_TaskSkipBatchRevalidation;
         private bool m_QueuedSkipRevalidation;
+        private bool m_QueuedAllowsPartialUndo;
+        private int? m_PartialUndoRevision;
+        private bool m_PartialUndoSkipRevalidation;
         private int m_UndoRefreshDelayFrames;
         private readonly List<UndoBuildingRefreshTarget> m_UndoRefreshBuildingTargets = new List<UndoBuildingRefreshTarget>();
+        private readonly List<UndoNetRefreshTarget> m_UndoRefreshNets = new List<UndoNetRefreshTarget>();
         private readonly List<float3> m_UndoRefreshNetPositions = new List<float3>();
+        private const float UndoRoadGridCellSize = 64f;
         private const int UndoAccessRefreshDelayFrames = 4;
         private readonly Dictionary<Entity, bool> m_UndoAccessRefreshBuildings = new Dictionary<Entity, bool>();
+        private readonly HashSet<Entity> m_UndoInternalSubNetRetryBuildings = new HashSet<Entity>();
         private int m_UndoDiagDelayFrames;
         private int m_UndoAccessPassesRemaining;
-        private int m_UndoBuildingObservationPassesRemaining;
-        private const int MaxUndoAccessRefreshPasses = 3;
+        private int m_UndoObservationPassesRemaining;
+        private const int MaxUndoAccessRefreshPasses = 4;
         private int m_UndoDiagRestoredCount;
         private int m_UndoDiagNeighborCount;
         private int m_UndoDiagStreetsRefreshed;
@@ -627,7 +636,7 @@ namespace MarqueeDelete
         {
             base.InitializeRaycast();
 
-            if (m_Dragging || m_Session.HasPolygonDraft)
+            if (m_Session.IsMouseButtonActive || m_Session.HasPolygonDraft)
             {
                 m_ToolRaycastSystem.typeMask = TypeMask.Terrain | TypeMask.Water;
                 m_ToolRaycastSystem.collisionMask = CollisionMask.OnGround | CollisionMask.Overground;
@@ -720,8 +729,10 @@ namespace MarqueeDelete
             SelectionCollector.ClearPrefabCache();
             m_UndoRefreshDelayFrames = 0;
             m_UndoRefreshBuildingTargets.Clear();
+            m_UndoRefreshNets.Clear();
             m_UndoRefreshNetPositions.Clear();
             m_UndoAccessRefreshBuildings.Clear();
+            m_UndoInternalSubNetRetryBuildings.Clear();
             m_UndoDiagDelayFrames = 0;
             m_UndoDiagBuildings.Clear();
             m_UndoDiagOperations.Clear();
@@ -739,8 +750,10 @@ namespace MarqueeDelete
             m_PendingAuditLog = null;
             m_UndoRefreshDelayFrames = 0;
             m_UndoRefreshBuildingTargets.Clear();
+            m_UndoRefreshNets.Clear();
             m_UndoRefreshNetPositions.Clear();
             m_UndoAccessRefreshBuildings.Clear();
+            m_UndoInternalSubNetRetryBuildings.Clear();
             m_UndoDiagDelayFrames = 0;
             m_UndoDiagBuildings.Clear();
             m_UndoDiagOperations.Clear();
@@ -818,8 +831,8 @@ namespace MarqueeDelete
 
         public bool ConfirmPendingDeletion(bool forceSkipRevalidation)
         {
-            if (HasActiveUndo || ColorModalOpen || m_Session.IsMouseButtonActive || HasQueuedDeletion || !CanConfirmCurrentSelection ||
-                !HasPending || m_PendingResult.AffectsProtectedObject)
+            if (HasActiveUndo || ColorModalOpen || IsPointerBusy || HasQueuedDeletion || !CanConfirmCurrentSelection ||
+                !HasPending || m_PendingResult.AffectsProtectedObject || m_PartialUndoRevision.HasValue)
                 return false;
             m_QueuedSkipRevalidation = forceSkipRevalidation;
             if (m_PendingResult.Breakdown.ImportantBuildings > 0)
@@ -838,10 +851,23 @@ namespace MarqueeDelete
             return QueueDeletion(m_QueuedSkipRevalidation);
         }
 
-        private bool QueueDeletion(bool skipRevalidation = false)
+        public bool ConfirmPartialUndoDeletion(int selectionRevision)
+        {
+            if (m_PartialUndoRevision != selectionRevision || !HasPending || !CanConfirmCurrentSelection ||
+                HasQueuedDeletion || HasActiveUndo || IsPointerBusy || ColorModalOpen || ImportantModalOpen ||
+                m_PendingResult.AffectsProtectedObject)
+            {
+                return false;
+            }
+
+            return QueueDeletion(m_PartialUndoSkipRevalidation, allowPartialUndo: true);
+        }
+
+        private bool QueueDeletion(bool skipRevalidation = false, bool allowPartialUndo = false)
         {
             m_QueuedDeletion = m_PendingResult;
             m_QueuedSkipRevalidation = skipRevalidation;
+            m_QueuedAllowsPartialUndo = allowPartialUndo;
             m_ImportantModalOpen = false;
             return true;
         }
@@ -868,13 +894,11 @@ namespace MarqueeDelete
             m_ImportantModalOpen = false;
             m_QueuedDeletion = null;
 
+            bool reviewing = IsReviewingInterruptedDeletion;
             if (next != null && next.Count > 0)
             {
-                // Even if ConfirmBeforeDelete is false, keep the remaining items in pending
-                // review state so the player sees what remains before confirming.
-                bool reviewing = IsReviewingInterruptedDeletion;
-                SetPending(next, changed: false, openImportantModal: false);
-                if (reviewing) m_InterruptedReview = m_PendingResult;
+                // Keep the remaining items visible before confirming, including in direct-delete mode.
+                SetPending(next, interruptedReview: reviewing);
                 if (!next.AffectsProtectedObject)
                 {
                     SelectionNotice = $"excluded|{excludedCount}";
@@ -883,7 +907,7 @@ namespace MarqueeDelete
             }
             else
             {
-                SetPending(null);
+                SetPending(next, retainIfEmpty: reviewing, interruptedReview: reviewing);
                 SelectionNotice = $"excluded_all|{excludedCount}";
                 PlayUiSound(selectEntity: false);
             }
@@ -908,6 +932,7 @@ namespace MarqueeDelete
         private void SetPendingResultAndBumpRevision(SelectionResult result)
         {
             m_InterruptedReview = null;
+            m_PartialUndoRevision = null;
             m_PendingResult = result;
             m_ResultRevision++;
             m_CachedImpactReport = string.Empty;
@@ -918,10 +943,12 @@ namespace MarqueeDelete
             SelectionResult result,
             bool changed = false,
             bool openImportantModal = false,
-            bool retainIfEmpty = false)
+            bool retainIfEmpty = false,
+            bool interruptedReview = false)
         {
             bool retain = result != null && (result.Count > 0 || (retainIfEmpty && result.HasRetainedEdits));
             SetPendingResultAndBumpRevision(retain ? result : null);
+            if (interruptedReview) m_InterruptedReview = m_PendingResult;
             if (!m_SuppressHistoryPush && retain && result != null && result.Shape.IsUsable())
             {
                 PushSelectionHistory(result.Shape);
@@ -976,7 +1003,11 @@ namespace MarqueeDelete
             if (IsReviewingInterruptedDeletion)
             {
                 m_QueuedDeletion = null;
-                SetPending(null);
+                SelectionResult revised = RevalidateInterrupted(m_InterruptedDeletion, m_InterruptedReview);
+                bool keepImportantModal = m_ImportantModalOpen && revised.Breakdown.ImportantBuildings > 0;
+                SetPending(revised, openImportantModal: keepImportantModal,
+                    retainIfEmpty: true, interruptedReview: true);
+                if (revised.Plan.Submitted.Count == 0) SelectionNotice = "resume_unavailable";
                 return;
             }
             bool wasModalOpen = m_ImportantModalOpen;
@@ -1265,9 +1296,11 @@ namespace MarqueeDelete
                 inputDeps.Complete();
                 SelectionResult queued = m_QueuedDeletion;
                 bool skipReview = m_QueuedSkipRevalidation;
+                bool allowPartialUndo = m_QueuedAllowsPartialUndo;
                 m_QueuedDeletion = null;
                 m_QueuedSkipRevalidation = false;
-                SubmitConfirmedDeletion(queued, skipReview);
+                m_QueuedAllowsPartialUndo = false;
+                SubmitConfirmedDeletion(queued, skipReview, allowPartialUndo);
                 return inputDeps;
             }
 
@@ -1340,7 +1373,7 @@ namespace MarqueeDelete
 
             SyncToolActionStates(
                 toolRunning: step.ToolHotkeysAllowed,
-                hasPending: step.CanConfirmPending,
+                hasPending: step.CanConfirmPending && !m_PartialUndoRevision.HasValue,
                 canForceConfirm: step.CanForceConfirm,
                 canExcludeImportant: step.CanExcludeImportant,
                 canClear: step.CanClear,
@@ -1418,6 +1451,7 @@ namespace MarqueeDelete
                     break;
                 case ToolStepOutcome.RectanglePressStarted:
                     m_PressHitEntity = m_CursorHitEntity;
+                    CaptureRectangleAxes();
                     break;
                 case ToolStepOutcome.RectanglePressCleared:
                     m_PressHitEntity = Entity.Null;
@@ -1428,6 +1462,7 @@ namespace MarqueeDelete
                     m_PreviewDirty = true;
                     m_PreviewInterval = 0.10f;
                     m_LastPreviewTime = UnityEngine.Time.realtimeSinceStartup;
+                    SyncHighlights(null);
                     break;
                 case ToolStepOutcome.RectangleContinueDrag:
                     {
@@ -1442,7 +1477,7 @@ namespace MarqueeDelete
                     break;
                 case ToolStepOutcome.RectangleSingleClickAdd:
                     {
-                        Entity pickTarget = m_CursorHitEntity != Entity.Null ? m_CursorHitEntity : m_PressHitEntity;
+                        Entity pickTarget = m_PressHitEntity;
                         m_PressHitEntity = Entity.Null;
                         HandleSingleClickAdd(pickTarget);
                         break;
@@ -1569,7 +1604,7 @@ namespace MarqueeDelete
                 {
                     m_PreviewResult = null;
                     m_ResultRevision++;
-                    SyncHighlights(m_PendingResult);
+                    SyncHighlights(null);
                 }
                 m_PreviewDirty = true;
                 return;
@@ -1674,13 +1709,18 @@ namespace MarqueeDelete
 
             if (!shape.IsUsable())
             {
-                if (!shape.IsRectangleFastPath)
+                if (shape.IsRectangleFastPath)
+                {
+                    SetPending(null);
+                    SelectionNotice = "rectangle_too_small";
+                }
+                else
                 {
                     m_LastClosedShapeInvalid = true;
                     m_InvalidShapeMode = shape.Mode;
-                    PlayUiSound(selectEntity: false);
+                    SyncHighlights(m_PendingResult);
                 }
-                SyncHighlights(m_PendingResult);
+                PlayUiSound(selectEntity: false);
                 return false;
             }
 
@@ -1712,7 +1752,6 @@ namespace MarqueeDelete
                     return true;
                 }
 
-                SetPending(null);
                 ExecuteDeletion(finalResult);
                 return true;
             }
@@ -1720,12 +1759,13 @@ namespace MarqueeDelete
             bool openImportantModalImmediately = m_InterruptedDeletion == null && !Mod.Settings.ConfirmBeforeDelete &&
                                                  !finalResult.AffectsProtectedObject &&
                                                  finalResult.Breakdown.ImportantBuildings > 0;
-            SetPending(finalResult, changed: false, openImportantModal: openImportantModalImmediately);
+            SetPending(finalResult, openImportantModal: openImportantModalImmediately, retainIfEmpty: true);
             if (HasPending) PlayUiSound(selectEntity: true);
             return true;
         }
 
-        private void SubmitConfirmedDeletion(SelectionResult reviewed, bool forceSkipRevalidation = false)
+        private void SubmitConfirmedDeletion(SelectionResult reviewed, bool forceSkipRevalidation = false,
+            bool allowPartialUndo = false)
         {
             if (reviewed.FacilityTargets != null)
             {
@@ -1745,16 +1785,17 @@ namespace MarqueeDelete
             int threshold = settings.LargeSelectionThreshold;
             bool hasNewImportant = HasNewImportantBuilding(current, reviewed);
             bool planNeedsReview = current.Plan.ExpandsConfirmation(reviewed.Plan) ||
-                (!skipReview && (current.Plan.ChangesConfirmation(reviewed.Plan)
+                (!skipReview && ((current.Plan.ChangesConfirmation(reviewed.Plan) &&
+                    MissesLiveStaticTarget(current, reviewed.Items, 0, reviewed.Items.Count))
                 || (!ConfirmationPolicy.NeedsLargeSelectionWarning(reviewed.EffectiveCount, threshold) &&
                       ConfirmationPolicy.NeedsLargeSelectionWarning(current.EffectiveCount, threshold))));
             bool needsReview = planNeedsReview || hasNewImportant;
 
             if (needsReview || current.AffectsProtectedObject)
             {
-                bool keepImportantModal = needsReview && !current.AffectsProtectedObject && current.Breakdown.ImportantBuildings > 0;
-                SetPending(current, changed: needsReview, openImportantModal: keepImportantModal);
-                if (reviewing) m_InterruptedReview = m_PendingResult;
+                bool keepImportantModal = hasNewImportant && !current.AffectsProtectedObject && current.Breakdown.ImportantBuildings > 0;
+                SetPending(current, changed: needsReview, openImportantModal: keepImportantModal,
+                    retainIfEmpty: true, interruptedReview: reviewing);
                 return;
             }
 
@@ -1763,22 +1804,17 @@ namespace MarqueeDelete
             if (!CanSubmitDeletionNow)
             {
                 AppendStatusLine("[State: deletion-blocked, Reason: DeletionSubmit " + TierFor(CompatibilityGroup.DeletionSubmit) + ", Stage: confirm]");
-                SetPending(current, changed: false, openImportantModal: false);
-
-                // IsReviewingInterruptedDeletion is a reference comparison, so the review marker has to
-                // follow the pending result that was just installed.
-                if (reviewing) m_InterruptedReview = m_PendingResult;
+                SetPending(current, retainIfEmpty: true, interruptedReview: reviewing);
 
                 SelectionNotice = "deletion_blocked_compat";
                 return;
             }
 
-            if (reviewing && current.Plan.Submitted.Count > 0) m_InterruptedDeletion = null;
-            SetPending(null);
-            ExecuteDeletion(current, skipReview, selectionUnderground);
+            ExecuteDeletion(current, skipReview, selectionUnderground, reviewing, allowPartialUndo);
         }
 
-        private void ExecuteDeletion(SelectionResult result, bool skipRevalidation = false, bool? selectionUnderground = null)
+        private void ExecuteDeletion(SelectionResult result, bool skipRevalidation = false, bool? selectionUnderground = null,
+            bool reviewingInterrupted = false, bool allowPartialUndo = false)
         {
             if (HasActiveUndo) return;
 
@@ -1792,18 +1828,27 @@ namespace MarqueeDelete
                 return;
             }
 
-            if (result.Plan.Submitted.Count == 0) return;
+            if (result.Plan.Submitted.Count == 0)
+            {
+                SetPending(result, retainIfEmpty: true, interruptedReview: reviewingInterrupted);
+                return;
+            }
 
             bool batched = result.EffectiveCount > MaxBatchImpact || result.Plan.Submitted.Count > MaxBatchRoots;
-            if (batched && m_UndoManager.PrepareBatchedCapture(EntityManager, result.Plan))
+            bool partialUndo = batched && m_UndoManager.PrepareBatchedCapture(EntityManager, result.Plan);
+            if (partialUndo && !allowPartialUndo)
             {
                 m_UndoManager.DiscardPreparedCapture();
-                SetPending(result);
-                SelectionNotice = "undo_capture_limit";
+                SetPending(result, retainIfEmpty: true, interruptedReview: reviewingInterrupted);
+                m_PartialUndoRevision = ResultRevision;
+                m_PartialUndoSkipRevalidation = skipRevalidation;
+                SelectionNotice = "undo_capture_limit|" + ResultRevision;
                 AppendStatusLine($"[State: deletion-capture-limit, Selected: {result.Count}, Limit: {DeletionUndoManager.MaxEntitiesPerSnapshot}]");
                 return;
             }
 
+            if (reviewingInterrupted) m_InterruptedDeletion = null;
+            SetPending(null);
             int entitiesBefore = EntityManager.UniversalQuery.CalculateEntityCount();
             m_PendingAuditLog = new DeletionAuditLog
             {
@@ -1813,6 +1858,11 @@ namespace MarqueeDelete
                 EntitiesBefore = entitiesBefore,
                 FramesRemaining = 2
             };
+
+            if (partialUndo)
+            {
+                AppendStatusLine($"[State: partial-undo-confirmed, Operation: {m_PendingAuditLog.OperationId}, Selected: {result.Count}]");
+            }
 
             m_GlobalUndo.ClearFinishedNotice();
             m_UndoManager.ClearFinishedNotice();
@@ -1826,6 +1876,7 @@ namespace MarqueeDelete
                     .ThenBy(item => item.Entity, EntityOrder.ByIndex)
                     .ToList();
                 m_DeferredDeletionNodes = Cascade.GetApprovedNodes(EntityManager, result.Plan);
+                m_BlockedDeletionItems = null;
                 m_BlockedDeletionNodes = null;
                 m_BatchedDeletionUnderground = selectionUnderground ?? m_Underground;
                 m_NextDeletionItem = 0;
@@ -1945,7 +1996,6 @@ namespace MarqueeDelete
                     if (units[i].Count > threshold) m_OversizedRoots.Add(units[i].Root);
                 }
 
-                m_TaskRecord.Review += oversized;
                 LogBatchRecord("oversized-unit", m_TaskRecord);
             }
         }
@@ -1998,10 +2048,10 @@ namespace MarqueeDelete
             int remaining = rootCount + m_DeferredDeletionNodes.Count - m_NextDeletionItem;
             if (remaining == 0)
             {
-                if (m_BlockedDeletionNodes != null)
+                if (m_BlockedDeletionItems != null || m_BlockedDeletionNodes != null)
                 {
                     PauseDeletion("changed");
-                    SelectionNotice = "deletion_changed";
+                    SelectionNotice = m_InterruptedDeletion != null ? "deletion_changed" : string.Empty;
                 }
                 else
                 {
@@ -2054,6 +2104,8 @@ namespace MarqueeDelete
             SelectionFilterMask filter = settings.BuildFilterMask();
             SafetyOptions safety = settings.BuildSafetyOptions();
             SelectionResult batch;
+            string reviewReason;
+            Entity expansionTarget;
             while (true)
             {
                 batch = cleaningNodes
@@ -2061,17 +2113,29 @@ namespace MarqueeDelete
                         filter, safety, m_BatchedDeletionUnderground, m_DeferredDeletionNodes.GetRange(nodeOffset, length))
                     : SelectionCollector.Revalidate(World, EntityManager, approved,
                         m_DeletionItems.GetRange(m_NextDeletionItem, length), filter, safety, m_BatchedDeletionUnderground);
-                if (batch.EffectiveCount <= MaxBatchImpact || length == 1) break;
-                length /= 2;
+                reviewReason = GetBatchReviewReason(batch, approved, cleaningNodes, length, out expansionTarget);
+                int narrower = BatchWindowPolicy.NarrowCandidate(length, batch.EffectiveCount > MaxBatchImpact,
+                    reviewReason != null);
+                if (narrower == length) break;
+                length = narrower;
             }
 
-            if (batch.AffectsProtectedObject ||
-                HasNewImportantBuilding(batch, approved) ||
-                batch.Plan.ExpandsConfirmation(approved.Plan) ||
-                (!m_TaskSkipBatchRevalidation && !cleaningNodes && MissesLiveStaticTarget(batch, length)))
+            if (reviewReason != null)
             {
-                PauseDeletion("changed");
-                SelectionNotice = "deletion_changed";
+                // The narrowed batch contains one target. Keep it for review and continue with
+                // the other approved targets before asking the player to review the remainder.
+                if (cleaningNodes)
+                    (m_BlockedDeletionNodes ??= new List<Entity>()).Add(m_DeferredDeletionNodes[nodeOffset]);
+                else
+                    (m_BlockedDeletionItems ??= new List<SelectedEntityItem>()).Add(m_DeletionItems[m_NextDeletionItem]);
+
+                if (++m_TaskRecord.Review <= 8)
+                {
+                    string detail = expansionTarget == Entity.Null ? string.Empty : DescribeExpansion(expansionTarget);
+                    AppendStatusLine($"[State: batch-review-deferred, Operation: {m_PendingAuditLog?.OperationId}, Reason: {reviewReason}, Phase: {phase}{detail}]");
+                }
+                m_NextDeletionItem++;
+                SelectionNotice = "deleting|" + RemainingText();
                 return;
             }
 
@@ -2098,7 +2162,8 @@ namespace MarqueeDelete
             m_NextDeletionItem += length;
             m_TaskRecord.Batches++;
             m_TaskRecord.Submitted += batch.Plan.Submitted.Count;
-            m_TaskRecord.Pending = Math.Max(0, remaining - length);
+            m_TaskRecord.Pending = remaining - length +
+                (m_BlockedDeletionItems?.Count ?? 0) + (m_BlockedDeletionNodes?.Count ?? 0);
             RecordObservation(batch.Plan);
 
             // Measured cost of the batch itself (revalidation plus command creation), not of the
@@ -2107,6 +2172,35 @@ namespace MarqueeDelete
             m_LastBatchCostMs = costMs < 1 ? 1 : costMs;
             m_BatchObserveDeadline = UnityEngine.Time.realtimeSinceStartup + (cleaningNodes ? NodeObserveTimeout : BatchObserveTimeout);
             SelectionNotice = "deleting|" + Math.Max(0, remaining - length);
+        }
+
+        private string GetBatchReviewReason(SelectionResult batch, SelectionResult approved,
+            bool cleaningNodes, int length, out Entity expansionTarget)
+        {
+            expansionTarget = Entity.Null;
+            if (batch.AffectsProtectedObject) return "protected-object";
+            if (HasNewImportantBuilding(batch, approved)) return "new-important-building";
+            if (batch.Plan.TryFindConfirmationExpansion(approved.Plan, out expansionTarget)) return "cascade-expanded";
+            if (!m_TaskSkipBatchRevalidation && !cleaningNodes &&
+                MissesLiveStaticTarget(batch, m_DeletionItems, m_NextDeletionItem, length))
+                return "static-target-unavailable";
+            return null;
+        }
+
+        private string DescribeExpansion(Entity entity)
+        {
+            string kind = EntityManager.HasComponent<Edge>(entity) ? "edge" :
+                EntityManager.HasComponent<Game.Net.Node>(entity) ? "node" :
+                EntityManager.HasComponent<Lane>(entity) ? "lane" :
+                EntityManager.HasComponent<Game.Objects.Secondary>(entity) ? "secondary-object" :
+                EntityManager.HasComponent<Game.Buildings.Building>(entity) ? "building" :
+                EntityManager.HasComponent<Game.Buildings.ServiceUpgrade>(entity) ? "upgrade" :
+                EntityManager.HasComponent<Game.Areas.Area>(entity) ? "area" :
+                EntityManager.HasComponent<Game.Objects.Object>(entity) ? "sub-object" : "other";
+            Entity owner = EntityManager.HasComponent<Owner>(entity)
+                ? EntityManager.GetComponentData<Owner>(entity).m_Owner
+                : Entity.Null;
+            return $", Expansion: {kind} {entity}, Owner: {owner}";
         }
 
         private bool SubmitDeletionPlan(DeletionPlan plan, bool deferUndoCommit)
@@ -2139,14 +2233,15 @@ namespace MarqueeDelete
             return true;
         }
 
-        private bool MissesLiveStaticTarget(SelectionResult batch, int length)
+        private bool MissesLiveStaticTarget(SelectionResult batch,
+            IReadOnlyList<SelectedEntityItem> expected, int offset, int length)
         {
             if (batch.Items.Count == length) return false;
 
             var kept = new HashSet<Entity>(batch.Entities);
-            for (int i = m_NextDeletionItem; i < m_NextDeletionItem + length; i++)
+            for (int i = offset; i < offset + length; i++)
             {
-                SelectedEntityItem item = m_DeletionItems[i];
+                SelectedEntityItem item = expected[i];
                 if (item.Category != SelectionCategory.Moving && IsLiveDeletionTarget(item.Entity) &&
                     !kept.Contains(item.Entity))
                     return true;
@@ -2154,8 +2249,30 @@ namespace MarqueeDelete
             return false;
         }
 
-        private bool IsLiveDeletionTarget(Entity entity) =>
-            EntityManager.Exists(entity) && !EntityManager.HasComponent<Deleted>(entity);
+        /// <summary>
+        /// True only while the entity still exists, is not marked Deleted, and still carries at least one
+        /// live game component. When Unity ECS destroys an entity carrying an ICleanupComponentData /
+        /// ICleanupBufferElementData (such as third-party mods like Write Everywhere or StateOwnedEnterprise),
+        /// DestroyEntity strips Deleted and all regular components while keeping an empty cleanup stub alive
+        /// (Exists == true). Treating that cleanup stub as live stalls every batch for BatchObserveTimeout (3s).
+        /// </summary>
+        private bool IsLiveDeletionTarget(Entity entity)
+        {
+            if (!EntityManager.Exists(entity) || EntityManager.HasComponent<Deleted>(entity))
+            {
+                return false;
+            }
+
+            return EntityManager.HasComponent<PrefabRef>(entity)
+                || EntityManager.HasComponent<Game.Objects.Object>(entity)
+                || EntityManager.HasComponent<Edge>(entity)
+                || EntityManager.HasComponent<Game.Net.Node>(entity)
+                || EntityManager.HasComponent<Lane>(entity)
+                || EntityManager.HasComponent<Game.Areas.Area>(entity)
+                || EntityManager.HasComponent<Game.Vehicles.Vehicle>(entity)
+                || EntityManager.HasComponent<Game.Creatures.Creature>(entity)
+                || EntityManager.HasComponent<Game.Routes.Route>(entity);
+        }
 
         /// <summary>
         /// Counts the facility units the remaining items belong to. Units come from the approved plan,
@@ -2215,9 +2332,16 @@ namespace MarqueeDelete
             var unitIndices = new List<int>();
             var nodeIndices = new List<int>();
             InterruptedCapture.Capture(m_NextDeletionItem, rootsTotal, unitAlive, nodeAlive,
-                unitIndices, nodeIndices, out int unitRemainder, out int nodeRemainder);
+                unitIndices, nodeIndices, out _, out _);
 
-            var roots = new List<SelectedEntityItem>(unitIndices.Count);
+            var roots = new List<SelectedEntityItem>(unitIndices.Count + (m_BlockedDeletionItems?.Count ?? 0));
+            if (m_BlockedDeletionItems != null)
+            {
+                foreach (SelectedEntityItem item in m_BlockedDeletionItems)
+                {
+                    if (IsLiveDeletionTarget(item.Entity)) roots.Add(item);
+                }
+            }
             for (int i = 0; i < unitIndices.Count; i++)
             {
                 roots.Add(m_DeletionItems[unitIndices[i]]);
@@ -2254,9 +2378,14 @@ namespace MarqueeDelete
                 };
             }
 
+            else if (reason == "changed")
+            {
+                reason = "complete";
+            }
+
             if (m_TaskRecord != null)
             {
-                m_TaskRecord.Pending = unitRemainder + nodeRemainder + (m_BlockedDeletionNodes != null ? m_BlockedDeletionNodes.Count : 0);
+                m_TaskRecord.Pending = roots.Count + nodes.Count;
 
                 // The cursor already moved past everything this task submitted, so those entities are
                 // not in the returned selection. A pause is not a cancellation: count what was written
@@ -2274,74 +2403,46 @@ namespace MarqueeDelete
             FinishDeletionBatches(reason);
         }
 
+        private SelectionResult RevalidateInterrupted(InterruptedDeletion interrupted, SelectionResult currentReview)
+        {
+            Settings settings = Mod.Settings;
+            return SelectionCollector.Revalidate(World, EntityManager, currentReview ?? interrupted.Approved, interrupted.Items,
+                settings.BuildFilterMask(), settings.BuildSafetyOptions(), interrupted.Underground, interrupted.Nodes);
+        }
+
         public void ReviewInterruptedDeletion()
         {
-            if (m_InterruptedDeletion == null || HasQueuedDeletion || HasActiveUndo ||
-                IsPointerBusy || IsMouseButtonBusy || ImportantModalOpen || ColorModalOpen) return;
+            if (m_InterruptedDeletion == null || Mod.Settings == null || HasQueuedDeletion || HasActiveUndo ||
+                IsPointerBusy || ImportantModalOpen || ColorModalOpen) return;
 
             InterruptedDeletion interrupted = m_InterruptedDeletion;
-            Settings settings = Mod.Settings;
-            var result = SelectionCollector.Revalidate(World, EntityManager, interrupted.Approved, interrupted.Items,
-                settings.BuildFilterMask(), settings.BuildSafetyOptions(), interrupted.Underground, interrupted.Nodes);
-
-            if (result.Plan.Submitted.Count == 0)
-            {
-                SetPending(null);
-                SelectionNotice = "resume_unavailable";
-                return;
-            }
-
+            var result = RevalidateInterrupted(interrupted, IsReviewingInterruptedDeletion ? m_InterruptedReview : null);
             SetUndergroundState(interrupted.Underground);
-            SetPending(result);
-            m_InterruptedReview = m_PendingResult;
+            SetPending(result, retainIfEmpty: true, interruptedReview: true);
+            if (result.Plan.Submitted.Count == 0) SelectionNotice = "resume_unavailable";
         }
 
         public void ContinueInterruptedDeletion(bool skipRevalidation = true)
         {
-            if (m_InterruptedDeletion == null || HasQueuedDeletion || HasActiveUndo ||
-                IsPointerBusy || IsMouseButtonBusy || ImportantModalOpen || ColorModalOpen) return;
+            if (m_InterruptedDeletion == null || Mod.Settings == null || IsReviewingInterruptedDeletion ||
+                HasQueuedDeletion || HasActiveUndo || IsPointerBusy || ImportantModalOpen || ColorModalOpen) return;
 
             InterruptedDeletion interrupted = m_InterruptedDeletion;
-            Settings settings = Mod.Settings;
-            var result = SelectionCollector.Revalidate(World, EntityManager, interrupted.Approved, interrupted.Items,
-                settings.BuildFilterMask(), settings.BuildSafetyOptions(), interrupted.Underground, interrupted.Nodes);
-
+            var result = RevalidateInterrupted(interrupted, null);
+            bool hasNewImportant = HasNewImportantBuilding(result, interrupted.Approved);
+            bool expanded = result.Plan.ExpandsConfirmation(interrupted.Approved.Plan);
+            SetUndergroundState(interrupted.Underground);
+            SetPending(result, changed: hasNewImportant || expanded,
+                openImportantModal: hasNewImportant && !result.AffectsProtectedObject,
+                retainIfEmpty: true, interruptedReview: true);
             if (result.Plan.Submitted.Count == 0)
             {
-                m_InterruptedDeletion = null;
-                m_InterruptedReview = null;
-                SetPending(null);
                 SelectionNotice = "resume_unavailable";
                 return;
             }
 
-            bool hasNewImportant = HasNewImportantBuilding(result, interrupted.Approved);
-            bool expanded = result.Plan.ExpandsConfirmation(interrupted.Approved.Plan);
-            if (result.AffectsProtectedObject || hasNewImportant || expanded)
-            {
-                SetUndergroundState(interrupted.Underground);
-                SetPending(
-                    result,
-                    changed: (hasNewImportant || expanded) && !result.AffectsProtectedObject,
-                    openImportantModal: hasNewImportant && !result.AffectsProtectedObject && result.Breakdown.ImportantBuildings > 0);
-                m_InterruptedReview = m_PendingResult;
-                return;
-            }
-
-            if (!CanSubmitDeletionNow)
-            {
-                AppendStatusLine("[State: deletion-blocked, Reason: DeletionSubmit " + TierFor(CompatibilityGroup.DeletionSubmit) + ", Stage: continue]");
-                SetUndergroundState(interrupted.Underground);
-                SetPending(result);
-                m_InterruptedReview = m_PendingResult;
-                SelectionNotice = "deletion_blocked_compat";
-                return;
-            }
-
-            m_InterruptedDeletion = null;
-            m_InterruptedReview = null;
-            SetPending(null);
-            ExecuteDeletion(result, skipRevalidation, selectionUnderground: interrupted.Underground);
+            if (result.AffectsProtectedObject || hasNewImportant || expanded) return;
+            QueueDeletion(skipRevalidation);
             PlayUiSound(selectEntity: true);
         }
 
@@ -2363,6 +2464,7 @@ namespace MarqueeDelete
 
             m_BatchedDeletion = null;
             m_DeletionItems = null;
+            m_BlockedDeletionItems = null;
             m_DeferredDeletionNodes = null;
             m_BlockedDeletionNodes = null;
             PushBulkDeleteSnapshot(m_UndoManager.FinalizeDeferredCaptureDetached());
@@ -2655,8 +2757,10 @@ namespace MarqueeDelete
             {
                 m_UndoRefreshDelayFrames = 0;
                 m_UndoRefreshBuildingTargets.Clear();
+                m_UndoRefreshNets.Clear();
                 m_UndoRefreshNetPositions.Clear();
                 m_UndoAccessRefreshBuildings.Clear();
+                m_UndoInternalSubNetRetryBuildings.Clear();
                 m_UndoDiagDelayFrames = 0;
                 m_UndoDiagBuildings.Clear();
                 m_UndoDiagOperations.Clear();
@@ -2717,12 +2821,13 @@ namespace MarqueeDelete
 
         private void ScheduleUndoConnectionRefresh()
         {
-            bool hasDelRefresh = m_UndoManager.TryConsumeConnectionRefresh(m_UndoRefreshBuildingTargets, m_UndoRefreshNetPositions);
+            bool hasDelRefresh = m_UndoManager.TryConsumeConnectionRefresh(m_UndoRefreshBuildingTargets, m_UndoRefreshNets);
             bool hasInPlaceRefresh = m_GlobalUndo.TryConsumeInPlaceNetRefresh(m_UndoRefreshNetPositions);
-            if ((hasDelRefresh || hasInPlaceRefresh) && m_UndoRefreshDelayFrames == 0)
+            if (hasDelRefresh || hasInPlaceRefresh)
             {
-                m_UndoBuildingObservationPassesRemaining = MaxUndoAccessRefreshPasses;
-                m_UndoRefreshDelayFrames = UndoAccessRefreshDelayFrames;
+                m_UndoObservationPassesRemaining = MaxUndoAccessRefreshPasses;
+                if (m_UndoRefreshDelayFrames == 0)
+                    m_UndoRefreshDelayFrames = UndoAccessRefreshDelayFrames;
             }
         }
 
@@ -2921,16 +3026,16 @@ namespace MarqueeDelete
                 }
             }
 
-            if (depth < 2 && EntityManager.HasBuffer<Game.Objects.SubObject>(root))
+            if (depth < 3 && EntityManager.HasBuffer<Game.Objects.SubObject>(root))
             {
                 var subObjs = EntityManager.GetBuffer<Game.Objects.SubObject>(root, true);
                 for (int i = 0; i < subObjs.Length; i++)
                 {
                     Entity subObj = subObjs[i].m_SubObject;
-                    if (subObj == Entity.Null || !EntityManager.Exists(subObj) ||
+                    if (subObj == Entity.Null || subObj == root || !EntityManager.Exists(subObj) ||
                         EntityManager.HasComponent<Deleted>(subObj) ||
                         EntityManager.HasComponent<Temp>(subObj) ||
-                        EntityManager.HasComponent<Game.Buildings.Building>(subObj))
+                        marked.Contains(subObj))
                     {
                         continue;
                     }
@@ -2995,9 +3100,58 @@ namespace MarqueeDelete
             }
         }
 
+        private static void AddUndoRoadToGrid(Dictionary<long, List<int>> grid, Bounds3 bounds, float pad, int index)
+        {
+            int minX = (int)math.floor((bounds.min.x - pad) / UndoRoadGridCellSize);
+            int maxX = (int)math.floor((bounds.max.x + pad) / UndoRoadGridCellSize);
+            int minZ = (int)math.floor((bounds.min.z - pad) / UndoRoadGridCellSize);
+            int maxZ = (int)math.floor((bounds.max.z + pad) / UndoRoadGridCellSize);
+            for (int x = minX; x <= maxX; x++)
+            {
+                for (int z = minZ; z <= maxZ; z++)
+                {
+                    long key = RefreshCellKeyInt(x, z);
+                    if (!grid.TryGetValue(key, out var bucket)) grid[key] = bucket = new List<int>(4);
+                    bucket.Add(index);
+                }
+            }
+        }
+
+        private bool MatchSubmittedUndoNets(
+            Entity edge, Bezier4x3 curve, Bounds3 bounds, Dictionary<long, List<int>> grid,
+            HashSet<int> tested, bool[] observed)
+        {
+            if (grid.Count == 0 || !EntityManager.HasComponent<PrefabRef>(edge)) return false;
+
+            Entity prefab = EntityManager.GetComponentData<PrefabRef>(edge).m_Prefab;
+            int minX = (int)math.floor(bounds.min.x / UndoRoadGridCellSize);
+            int maxX = (int)math.floor(bounds.max.x / UndoRoadGridCellSize);
+            int minZ = (int)math.floor(bounds.min.z / UndoRoadGridCellSize);
+            int maxZ = (int)math.floor(bounds.max.z / UndoRoadGridCellSize);
+            bool matched = false;
+            tested.Clear();
+            for (int x = minX; x <= maxX; x++)
+            {
+                for (int z = minZ; z <= maxZ; z++)
+                {
+                    if (!grid.TryGetValue(RefreshCellKeyInt(x, z), out var bucket)) continue;
+                    foreach (int index in bucket)
+                    {
+                        if (tested.Add(index) && m_UndoRefreshNets[index].Matches(prefab, curve))
+                        {
+                            observed[index] = true;
+                            matched = true;
+                        }
+                    }
+                }
+            }
+
+            return matched;
+        }
+
         private void FlushUndoConnectionRefresh(ToolOutputBarrier barrier = null)
         {
-            if (m_UndoRefreshBuildingTargets.Count == 0 && m_UndoRefreshNetPositions.Count == 0)
+            if (m_UndoRefreshBuildingTargets.Count == 0 && m_UndoRefreshNets.Count == 0 && m_UndoRefreshNetPositions.Count == 0)
             {
                 return;
             }
@@ -3006,6 +3160,7 @@ namespace MarqueeDelete
             if (barrier == null)
             {
                 m_UndoRefreshBuildingTargets.Clear();
+                m_UndoRefreshNets.Clear();
                 m_UndoRefreshNetPositions.Clear();
                 return;
             }
@@ -3044,6 +3199,19 @@ namespace MarqueeDelete
                 bucket.Add(p);
             }
 
+            var submittedNetGrid = new Dictionary<long, List<int>>();
+            var observedNets = new bool[m_UndoRefreshNets.Count];
+            var testedNets = new HashSet<int>();
+            for (int i = 0; i < m_UndoRefreshNets.Count; i++)
+            {
+                Bounds3 bounds = MathUtils.Bounds(m_UndoRefreshNets[i].Curve);
+                minX = math.min(minX, bounds.min.x);
+                maxX = math.max(maxX, bounds.max.x);
+                minZ = math.min(minZ, bounds.min.z);
+                maxZ = math.max(maxZ, bounds.max.z);
+                AddUndoRoadToGrid(submittedNetGrid, bounds, UndoNetRefreshTarget.HorizontalTolerance, i);
+            }
+
             EntityCommandBuffer ecb = barrier.CreateCommandBuffer();
             var marked = new HashSet<Entity>(128);
             var candidateStandaloneEdges = new List<Entity>(128);
@@ -3054,8 +3222,7 @@ namespace MarqueeDelete
             var buildingLocalConnectSet = new HashSet<Entity>(64);
             var restoredBuildingEntries = new List<RestoredBuildingEntry>(Math.Max(8, m_UndoRefreshBuildingTargets.Count));
             var netCandidates = new List<Entity>(128);
-            var restoredRoadCurves = new List<RestoredRoadCurve>(Math.Max(16, m_UndoRefreshNetPositions.Count));
-            const float roadCurveCellSize = 64f;
+            var restoredRoadCurves = new List<RestoredRoadCurve>(Math.Max(16, m_UndoRefreshNets.Count + m_UndoRefreshNetPositions.Count));
             var roadCurveGrid = new Dictionary<long, List<int>>();
             float objMinX = minX, objMaxX = maxX, objMinZ = minZ, objMaxZ = maxZ;
             const float netSearchPad = 96f;
@@ -3100,18 +3267,21 @@ namespace MarqueeDelete
 
                     CollectStandaloneEdge(edge, candidateStandaloneEdges, candidateStandaloneEdgeSet);
 
-                    if (netGrid.Count == 0 || IsOwnedInternalNet(edge))
+                    if ((submittedNetGrid.Count == 0 && netGrid.Count == 0) || IsOwnedInternalNet(edge))
                     {
                         continue;
                     }
 
                     Bezier4x3 c = EntityManager.GetComponentData<Curve>(edge).m_Bezier;
-                    float3 mid = 0.125f * c.a + 0.375f * c.b + 0.375f * c.c + 0.125f * c.d;
-                    bool matchedRestoredNet = false;
+                    if (!DeletionUndoManager.IsBezierFinite(c)) continue;
+                    Bounds3 roadBounds = MathUtils.Bounds(c);
+                    bool matchedRestoredNet = MatchSubmittedUndoNets(edge, c, roadBounds, submittedNetGrid, testedNets, observedNets);
 
+                    // In-place undo already knows the live positions and only queues their midpoints.
+                    float3 mid = MathUtils.Position(c, 0.5f);
                     int ncx = (int)math.floor(mid.x / netCellSize);
                     int ncz = (int)math.floor(mid.z / netCellSize);
-                    for (int dx = -1; dx <= 1 && !matchedRestoredNet; dx++)
+                    for (int dx = -1; dx <= 1 && !matchedRestoredNet && netGrid.Count > 0; dx++)
                     {
                         for (int dz = -1; dz <= 1 && !matchedRestoredNet; dz++)
                         {
@@ -3136,7 +3306,6 @@ namespace MarqueeDelete
                         MarkConnectedBoundaryEdges(ecb, marked, edgeComp.m_Start);
                         MarkConnectedBoundaryEdges(ecb, marked, edgeComp.m_End);
 
-                        Bounds3 roadBounds = MathUtils.Bounds(c);
                         int curveIdx = restoredRoadCurves.Count;
                         restoredRoadCurves.Add(new RestoredRoadCurve { Curve = c, Bounds = roadBounds });
                         if (roadBounds.min.x < objMinX) objMinX = roadBounds.min.x;
@@ -3144,19 +3313,7 @@ namespace MarqueeDelete
                         if (roadBounds.min.z < objMinZ) objMinZ = roadBounds.min.z;
                         if (roadBounds.max.z > objMaxZ) objMaxZ = roadBounds.max.z;
 
-                        int rMinX = (int)math.floor((roadBounds.min.x - UndoRefreshLogic.RoadNeighborCenterRadius) / roadCurveCellSize);
-                        int rMaxX = (int)math.floor((roadBounds.max.x + UndoRefreshLogic.RoadNeighborCenterRadius) / roadCurveCellSize);
-                        int rMinZ = (int)math.floor((roadBounds.min.z - UndoRefreshLogic.RoadNeighborCenterRadius) / roadCurveCellSize);
-                        int rMaxZ = (int)math.floor((roadBounds.max.z + UndoRefreshLogic.RoadNeighborCenterRadius) / roadCurveCellSize);
-                        for (int rx = rMinX; rx <= rMaxX; rx++)
-                        {
-                            for (int rz = rMinZ; rz <= rMaxZ; rz++)
-                            {
-                                long rKey = RefreshCellKeyInt(rx, rz);
-                                if (!roadCurveGrid.TryGetValue(rKey, out var rBucket)) roadCurveGrid[rKey] = rBucket = new List<int>(4);
-                                rBucket.Add(curveIdx);
-                            }
-                        }
+                        AddUndoRoadToGrid(roadCurveGrid, roadBounds, UndoRefreshLogic.RoadNeighborCenterRadius, curveIdx);
                     }
                 }
             }
@@ -3264,12 +3421,12 @@ namespace MarqueeDelete
                         if (!matchedRestored && restoredRoadCurves.Count > 0)
                         {
                             bool hasNoRoadEdge = isBuilding && !HasLiveBuildingRoad(entity);
-                            int rcx = (int)math.floor(pos.x / roadCurveCellSize);
-                            int rcz = (int)math.floor(pos.z / roadCurveCellSize);
-                            int bMinX = (int)math.floor(entry.Bounds.min.x / roadCurveCellSize);
-                            int bMaxX = (int)math.floor(entry.Bounds.max.x / roadCurveCellSize);
-                            int bMinZ = (int)math.floor(entry.Bounds.min.z / roadCurveCellSize);
-                            int bMaxZ = (int)math.floor(entry.Bounds.max.z / roadCurveCellSize);
+                            int rcx = (int)math.floor(pos.x / UndoRoadGridCellSize);
+                            int rcz = (int)math.floor(pos.z / UndoRoadGridCellSize);
+                            int bMinX = (int)math.floor(entry.Bounds.min.x / UndoRoadGridCellSize);
+                            int bMaxX = (int)math.floor(entry.Bounds.max.x / UndoRoadGridCellSize);
+                            int bMinZ = (int)math.floor(entry.Bounds.min.z / UndoRoadGridCellSize);
+                            int bMaxZ = (int)math.floor(entry.Bounds.max.z / UndoRoadGridCellSize);
                             int cellMinX = Math.Min(rcx, bMinX);
                             int cellMaxX = Math.Max(rcx, bMaxX);
                             int cellMinZ = Math.Min(rcz, bMinZ);
@@ -3325,7 +3482,7 @@ namespace MarqueeDelete
                                 m_UndoDiagBuildings.Add(entity);
                                 if (matchedRestored)
                                 {
-                                    m_UndoAccessRefreshBuildings[entity] = target.OriginalRoadEdge != Entity.Null;
+                                    m_UndoAccessRefreshBuildings[entity] = target.ExpectsRoad(EntityManager);
                                     m_UndoAccessPassesRemaining = MaxUndoAccessRefreshPasses;
                                     m_UndoDiagRestoredCount++;
                                     restoredBuildingEntries.Add(new RestoredBuildingEntry
@@ -3341,6 +3498,16 @@ namespace MarqueeDelete
                                         m_UndoAccessRefreshBuildings.Add(entity, true);
                                     m_UndoAccessPassesRemaining = MaxUndoAccessRefreshPasses;
                                     m_UndoDiagNeighborCount++;
+                                    bool neighborNoRoad = !HasLiveBuildingRoad(entity);
+                                    if (neighborNoRoad || HasUnlinkedSpawnLocation(entity))
+                                    {
+                                        restoredBuildingEntries.Add(new RestoredBuildingEntry
+                                        {
+                                            Position = pos,
+                                            Bounds = entry.Bounds,
+                                            HasNoRoadEdge = neighborNoRoad,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -3427,18 +3594,31 @@ namespace MarqueeDelete
             m_UndoRefreshBuildingTargets.RemoveAll(target =>
                 matchedBuildings.TryGetValue(target, out Entity entity) && entity != Entity.Null);
             m_UndoRefreshNetPositions.Clear();
+            int pendingNets = 0;
+            for (int i = 0; i < observedNets.Length; i++)
+            {
+                if (!observedNets[i])
+                    m_UndoRefreshNets[pendingNets++] = m_UndoRefreshNets[i];
+            }
+            m_UndoRefreshNets.RemoveRange(pendingNets, m_UndoRefreshNets.Count - pendingNets);
+
+            if (m_UndoRefreshBuildingTargets.Count == 0 && pendingNets == 0) return;
+            if (--m_UndoObservationPassesRemaining > 0)
+            {
+                m_UndoRefreshDelayFrames = UndoAccessRefreshDelayFrames;
+                return;
+            }
+
             if (m_UndoRefreshBuildingTargets.Count > 0)
             {
-                if (--m_UndoBuildingObservationPassesRemaining > 0)
-                {
-                    m_UndoRefreshDelayFrames = UndoAccessRefreshDelayFrames;
-                }
-                else
-                {
-                    string operations = string.Join(", ", m_UndoRefreshBuildingTargets.Select(target => target.OperationId ?? "native").Distinct());
-                    AppendStatusLine($"[State: undo-buildings-unconfirmed, Operations: {operations}, Count: {m_UndoRefreshBuildingTargets.Count}]");
-                    m_UndoRefreshBuildingTargets.Clear();
-                }
+                string operations = string.Join(", ", m_UndoRefreshBuildingTargets.Select(target => target.OperationId ?? "native").Distinct());
+                AppendStatusLine($"[State: undo-buildings-unconfirmed, Operations: {operations}, Count: {m_UndoRefreshBuildingTargets.Count}]");
+                m_UndoRefreshBuildingTargets.Clear();
+            }
+            if (pendingNets > 0)
+            {
+                AppendStatusLine($"[State: undo-roads-unconfirmed, Count: {pendingNets}]");
+                m_UndoRefreshNets.Clear();
             }
         }
 
@@ -3694,15 +3874,17 @@ namespace MarqueeDelete
                     }
                 }
 
-                if (!matchedStreet && isRoad && restoredBuildingEntries.Count > 0)
+                bool isPathway = !isRoad && (eNetData.m_ConnectLayers & Layer.Pathway) != 0;
+                if (!matchedStreet && (isRoad || isPathway) && restoredBuildingEntries.Count > 0)
                 {
+                    float pad = isRoad ? UndoRefreshLogic.RoadNeighborCenterRadius : UndoRefreshLogic.PathwayNeighborLotMargin;
                     for (int b = 0; b < restoredBuildingEntries.Count; b++)
                     {
                         RestoredBuildingEntry rb = restoredBuildingEntries[b];
                         if (!UndoRefreshLogic.BoundsOverlapXZ(
                                 rb.Bounds.min.x, rb.Bounds.max.x, rb.Bounds.min.z, rb.Bounds.max.z,
                                 curveBounds.min.x, curveBounds.max.x, curveBounds.min.z, curveBounds.max.z,
-                                UndoRefreshLogic.RoadNeighborCenterRadius))
+                                pad))
                         {
                             continue;
                         }
@@ -3711,8 +3893,11 @@ namespace MarqueeDelete
                         float3 closestOnRoad = MathUtils.Position(bezier, tCenter);
                         float2 clampedBounds = math.clamp(closestOnRoad.xz, rb.Bounds.min.xz, rb.Bounds.max.xz);
                         float boundsDist = MathUtils.Distance(bezier.xz, clampedBounds, out _);
-                        if (UndoRefreshLogic.IsRestoredBuildingRoadCandidate(
-                                centerDist, boundsDist, rb.HasNoRoadEdge, closestOnRoad.y - rb.Position.y))
+                        float diffY = closestOnRoad.y - rb.Position.y;
+                        bool candidate = isRoad
+                            ? UndoRefreshLogic.IsRestoredBuildingRoadCandidate(centerDist, boundsDist, rb.HasNoRoadEdge, diffY)
+                            : UndoRefreshLogic.IsRestoredBuildingPathwayCandidate(boundsDist, diffY);
+                        if (candidate)
                         {
                             matchedStreet = true;
                             break;
@@ -3802,13 +3987,22 @@ namespace MarqueeDelete
             if (!CanRebuildNow || (Mod.Settings != null && !Mod.Settings.Enabled))
             {
                 m_UndoAccessRefreshBuildings.Clear();
+                m_UndoInternalSubNetRetryBuildings.Clear();
                 return false;
             }
 
-            // Refresh building entrances after the street update. Check spawn connections before
-            // deciding whether to keep a building in the bounded follow-up queue.
+            // Pass 1 refreshes owned internal SubNet edges in a node-free frame so DeadEnd and
+            // DisconnectedStart/End clear without cross-wiring; Pass 2+ refreshes spawns and
+            // retries warned buildings' LocalConnect links before one final internal SubNet pass.
             m_UndoAccessPassesRemaining--;
+            bool firstPass = m_UndoAccessPassesRemaining == MaxUndoAccessRefreshPasses - 1;
+            bool allowLocalConnectRetry = m_UndoAccessPassesRemaining == MaxUndoAccessRefreshPasses - 2;
+            bool flushInternalRetry = m_UndoAccessPassesRemaining == MaxUndoAccessRefreshPasses - 3 &&
+                                      m_UndoInternalSubNetRetryBuildings.Count > 0;
+            TryGetTrafficWarningPrefabs(out Entity carWarnPrefab, out Entity pedWarnPrefab, out Entity roadWarnPrefab);
+
             var marked = new HashSet<Entity>();
+            List<Entity> reconnectBuildings = null;
             EntityCommandBuffer ecb = barrier.CreateCommandBuffer();
             foreach (var entry in m_UndoAccessRefreshBuildings)
             {
@@ -3816,29 +4010,186 @@ namespace MarqueeDelete
                 if (!IsLiveRefreshEntity(building) || !EntityManager.HasComponent<Game.Buildings.Building>(building))
                     continue;
 
-                bool unlinked = (entry.Value && !HasLiveBuildingRoad(building)) || HasUnlinkedSpawnLocation(building);
-                if (unlinked || m_UndoAccessPassesRemaining == MaxUndoAccessRefreshPasses - 1)
+                bool warned = HasBuildingConnectionWarning(building, carWarnPrefab, pedWarnPrefab, roadWarnPrefab);
+                bool unlinked = (entry.Value && !HasLiveBuildingRoad(building)) || HasUnlinkedSpawnLocation(building) || warned;
+                bool refreshInternal = firstPass || (flushInternalRetry && m_UndoInternalSubNetRetryBuildings.Contains(building));
+                if (refreshInternal)
+                    MarkBuildingInternalSubNetEdgesUpdated(ecb, marked, building, includeUpgrades: true);
+                else if (allowLocalConnectRetry && warned)
+                    (reconnectBuildings ??= new List<Entity>(8)).Add(building);
+
+                if (unlinked || refreshInternal)
                 {
                     MarkEntityUpdated(ecb, marked, building);
                     MarkBuildingSpawnLocationsUpdated(ecb, marked, building);
                 }
 
-                if (!EntityManager.HasBuffer<Game.Buildings.InstalledUpgrade>(building)) continue;
-                var upgrades = EntityManager.GetBuffer<Game.Buildings.InstalledUpgrade>(building, true);
-                for (int i = 0; i < upgrades.Length; i++)
+                RefreshUpgradeSpawnLocations(ecb, marked, building, firstPass);
+            }
+
+            if (flushInternalRetry) m_UndoInternalSubNetRetryBuildings.Clear();
+            if (reconnectBuildings != null)
+                TryReconnectWarnedBuildingLocalConnects(ecb, marked, reconnectBuildings);
+
+            if (m_UndoAccessPassesRemaining == 0 || marked.Count == 0)
+            {
+                m_UndoAccessRefreshBuildings.Clear();
+                m_UndoInternalSubNetRetryBuildings.Clear();
+            }
+            return marked.Count > 0;
+        }
+
+        private void RefreshUpgradeSpawnLocations(EntityCommandBuffer ecb, HashSet<Entity> marked, Entity building, bool force)
+        {
+            if (!EntityManager.HasBuffer<Game.Buildings.InstalledUpgrade>(building)) return;
+            var upgrades = EntityManager.GetBuffer<Game.Buildings.InstalledUpgrade>(building, true);
+            for (int i = 0; i < upgrades.Length; i++)
+            {
+                Entity upgrade = upgrades[i].m_Upgrade;
+                if (IsLiveRefreshEntity(upgrade) && (force || HasUnlinkedSpawnLocation(upgrade)))
                 {
-                    Entity upgrade = upgrades[i].m_Upgrade;
-                    if (IsLiveRefreshEntity(upgrade) && (HasUnlinkedSpawnLocation(upgrade) ||
-                        m_UndoAccessPassesRemaining == MaxUndoAccessRefreshPasses - 1))
+                    MarkBuildingSpawnLocationsUpdated(ecb, marked, upgrade);
+                }
+            }
+        }
+
+        private void MarkBuildingInternalSubNetEdgesUpdated(
+            EntityCommandBuffer ecb, HashSet<Entity> marked, Entity root, bool includeUpgrades, int depth = 0)
+        {
+            if (EntityManager.HasBuffer<Game.Net.SubNet>(root))
+            {
+                var subNets = EntityManager.GetBuffer<Game.Net.SubNet>(root, true);
+                for (int i = 0; i < subNets.Length; i++)
+                {
+                    Entity subNet = subNets[i].m_SubNet;
+                    if (IsLiveRefreshEntity(subNet) && EntityManager.HasComponent<Edge>(subNet) &&
+                        IsOwnedInternalNet(subNet))
                     {
-                        MarkBuildingSpawnLocationsUpdated(ecb, marked, upgrade);
+                        MarkEntityUpdated(ecb, marked, subNet);
                     }
                 }
             }
 
-            if (m_UndoAccessPassesRemaining == 0 || marked.Count == 0)
-                m_UndoAccessRefreshBuildings.Clear();
-            return marked.Count > 0;
+            if (depth < 3 && EntityManager.HasBuffer<Game.Objects.SubObject>(root))
+            {
+                var subObjs = EntityManager.GetBuffer<Game.Objects.SubObject>(root, true);
+                for (int i = 0; i < subObjs.Length; i++)
+                {
+                    Entity subObj = subObjs[i].m_SubObject;
+                    if (subObj != root && IsLiveRefreshEntity(subObj))
+                    {
+                        MarkBuildingInternalSubNetEdgesUpdated(ecb, marked, subObj, includeUpgrades: false, depth: depth + 1);
+                    }
+                }
+            }
+
+            if (includeUpgrades && EntityManager.HasBuffer<Game.Buildings.InstalledUpgrade>(root))
+            {
+                var upgrades = EntityManager.GetBuffer<Game.Buildings.InstalledUpgrade>(root, true);
+                for (int i = 0; i < upgrades.Length; i++)
+                {
+                    Entity upg = upgrades[i].m_Upgrade;
+                    if (IsLiveRefreshEntity(upg))
+                    {
+                        MarkBuildingInternalSubNetEdgesUpdated(ecb, marked, upg, includeUpgrades: false, depth: depth + 1);
+                    }
+                }
+            }
+        }
+
+        private void TryReconnectWarnedBuildingLocalConnects(
+            EntityCommandBuffer ecb, HashSet<Entity> marked, List<Entity> warnedBuildings)
+        {
+            var localNodes = new List<Entity>(16);
+            var localNodeSet = new HashSet<Entity>(16);
+            var directStreets = new List<Entity>(8);
+            var directStreetSet = new HashSet<Entity>(8);
+            var buildingEntries = new List<RestoredBuildingEntry>(warnedBuildings.Count);
+
+            float minX = float.MaxValue, maxX = float.MinValue;
+            float minZ = float.MaxValue, maxZ = float.MinValue;
+            for (int i = 0; i < warnedBuildings.Count; i++)
+            {
+                Entity building = warnedBuildings[i];
+                if (!EntityManager.HasComponent<Game.Objects.Transform>(building)) continue;
+                int beforeNodes = localNodes.Count;
+                MarkBuildingGraphUpdated(
+                    ecb, marked, building, includeUpgrades: true, depth: 0,
+                    localNodes, localNodeSet, directStreets, directStreetSet);
+                if (localNodes.Count == beforeNodes && directStreets.Count == 0) continue;
+
+                m_UndoInternalSubNetRetryBuildings.Add(building);
+                float3 pos = EntityManager.GetComponentData<Game.Objects.Transform>(building).m_Position;
+                Bounds3 bounds = new Bounds3(pos - 16f, pos + 16f);
+                buildingEntries.Add(new RestoredBuildingEntry
+                {
+                    Position = pos,
+                    Bounds = bounds,
+                    HasNoRoadEdge = !HasLiveBuildingRoad(building),
+                });
+                if (pos.x < minX) minX = pos.x;
+                if (pos.x > maxX) maxX = pos.x;
+                if (pos.z < minZ) minZ = pos.z;
+                if (pos.z > maxZ) maxZ = pos.z;
+            }
+
+            if (buildingEntries.Count == 0) return;
+
+            var candidateEdges = new List<Entity>(32);
+            var candidateEdgeSet = new HashSet<Entity>(32);
+            var netSearch = World.GetExistingSystemManaged<Game.Net.SearchSystem>();
+            if (netSearch != null)
+            {
+                var netCandidates = new List<Entity>(64);
+                var tree = netSearch.GetNetSearchTree(true, out JobHandle deps);
+                deps.Complete();
+                const float pad = 48f;
+                var iter = new AabbEntityCollectIterator
+                {
+                    MinX = minX - pad,
+                    MaxX = maxX + pad,
+                    MinZ = minZ - pad,
+                    MaxZ = maxZ + pad,
+                    Results = netCandidates,
+                };
+                tree.Iterate(ref iter);
+                netSearch.AddNetSearchTreeReader(default(JobHandle));
+                for (int i = 0; i < netCandidates.Count; i++)
+                {
+                    CollectStandaloneEdge(netCandidates[i], candidateEdges, candidateEdgeSet);
+                }
+            }
+
+            MarkAdjacentStandaloneStreetsUpdated(
+                ecb, marked, directStreets, localNodes, buildingEntries, candidateEdges);
+        }
+
+        private void TryGetTrafficWarningPrefabs(out Entity carWarnPrefab, out Entity pedWarnPrefab, out Entity roadWarnPrefab)
+        {
+            carWarnPrefab = Entity.Null;
+            pedWarnPrefab = Entity.Null;
+            roadWarnPrefab = Entity.Null;
+            using (var cfgQ = EntityManager.CreateEntityQuery(ComponentType.ReadOnly<Game.Prefabs.TrafficConfigurationData>()))
+            {
+                if (!cfgQ.IsEmptyIgnoreFilter)
+                {
+                    var cfg = cfgQ.GetSingleton<Game.Prefabs.TrafficConfigurationData>();
+                    carWarnPrefab = cfg.m_CarConnectionNotification;
+                    pedWarnPrefab = cfg.m_PedestrianConnectionNotification;
+                    roadWarnPrefab = cfg.m_RoadConnectionNotification;
+                }
+            }
+        }
+
+        private bool HasBuildingConnectionWarning(
+            Entity building, Entity carWarnPrefab, Entity pedWarnPrefab, Entity roadWarnPrefab)
+        {
+            if (carWarnPrefab == Entity.Null && pedWarnPrefab == Entity.Null && roadWarnPrefab == Entity.Null)
+                return false;
+
+            int carWarns = 0, pedWarns = 0, roadWarns = 0;
+            CountConnectionIcons(building, carWarnPrefab, pedWarnPrefab, roadWarnPrefab, ref carWarns, ref pedWarns, ref roadWarns);
+            return carWarns > 0 || pedWarns > 0 || roadWarns > 0;
         }
 
         private bool HasLiveBuildingRoad(Entity building)
@@ -3878,19 +4229,7 @@ namespace MarqueeDelete
 
             try
             {
-                Entity carWarnPrefab = Entity.Null;
-                Entity pedWarnPrefab = Entity.Null;
-                Entity roadWarnPrefab = Entity.Null;
-                using (var cfgQ = EntityManager.CreateEntityQuery(ComponentType.ReadOnly<Game.Prefabs.TrafficConfigurationData>()))
-                {
-                    if (!cfgQ.IsEmptyIgnoreFilter)
-                    {
-                        var cfg = cfgQ.GetSingleton<Game.Prefabs.TrafficConfigurationData>();
-                        carWarnPrefab = cfg.m_CarConnectionNotification;
-                        pedWarnPrefab = cfg.m_PedestrianConnectionNotification;
-                        roadWarnPrefab = cfg.m_RoadConnectionNotification;
-                    }
-                }
+                TryGetTrafficWarningPrefabs(out Entity carWarnPrefab, out Entity pedWarnPrefab, out Entity roadWarnPrefab);
 
                 int matchedBuildings = 0;
                 int noRoadEdge = 0;
@@ -3952,7 +4291,8 @@ namespace MarqueeDelete
             Entity roadWarnPrefab,
             ref int carWarns,
             ref int pedWarns,
-            ref int roadWarns)
+            ref int roadWarns,
+            int depth = 0)
         {
             if (EntityManager.HasBuffer<Game.Notifications.IconElement>(root))
             {
@@ -3983,6 +4323,18 @@ namespace MarqueeDelete
                         if (p == carWarnPrefab) carWarns++;
                         else if (p == pedWarnPrefab) pedWarns++;
                         else if (p == roadWarnPrefab) roadWarns++;
+                    }
+                }
+            }
+            if (depth == 0 && EntityManager.HasBuffer<Game.Buildings.InstalledUpgrade>(root))
+            {
+                var upgrades = EntityManager.GetBuffer<Game.Buildings.InstalledUpgrade>(root, true);
+                for (int i = 0; i < upgrades.Length; i++)
+                {
+                    Entity upg = upgrades[i].m_Upgrade;
+                    if (IsLiveRefreshEntity(upg))
+                    {
+                        CountConnectionIcons(upg, carWarnPrefab, pedWarnPrefab, roadWarnPrefab, ref carWarns, ref pedWarns, ref roadWarns, depth + 1);
                     }
                 }
             }
@@ -4020,26 +4372,27 @@ namespace MarqueeDelete
             return false;
         }
 
-        private MarqueeShapeXZ BuildRectShape(float3 startWorld, float3 endWorld)
+        private void CaptureRectangleAxes()
         {
-            bool cameraAligned = Mod.Settings != null && Mod.Settings.CameraAlignedMarquee;
-            CoordXZ camFwd = new CoordXZ(0f, 1f);
+            m_RectangleCameraAligned = Mod.Settings != null && Mod.Settings.CameraAlignedMarquee;
+            m_RectangleForwardXZ = new CoordXZ(0f, 1f);
             Camera cam = ResolveActiveCamera();
-            if (cam != null)
+            if (m_RectangleCameraAligned && cam != null)
             {
                 UnityEngine.Transform tr = cam.transform;
                 Vector3 right = tr.right;
                 Vector3 fwd = tr.forward;
                 Vector3 up = tr.up;
-                camFwd = MarqueeShapeXZ.ResolveCameraForwardXZ(right.x, right.z, fwd.x, fwd.z, up.x, up.z);
+                m_RectangleForwardXZ = MarqueeShapeXZ.ResolveCameraForwardXZ(right.x, right.z, fwd.x, fwd.z, up.x, up.z);
             }
+        }
 
-            return MarqueeShapeXZ.FromPoints(
+        private MarqueeShapeXZ BuildRectShape(float3 startWorld, float3 endWorld) =>
+            MarqueeShapeXZ.FromPoints(
                 new CoordXZ(startWorld.x, startWorld.z),
                 new CoordXZ(endWorld.x, endWorld.z),
-                camFwd,
-                cameraAligned);
-        }
+                m_RectangleForwardXZ,
+                m_RectangleCameraAligned);
 
         private static float2 ReadMouseScreenPosition()
         {
@@ -4196,7 +4549,7 @@ namespace MarqueeDelete
         private void HandleSingleClickRemove(Entity pickedEntity)
         {
             if (IsEditingRoadFacilities || HasActiveUndo || m_ImportantModalOpen || !HasPending ||
-                IsReviewingInterruptedDeletion || pickedEntity == Entity.Null)
+                pickedEntity == Entity.Null)
             {
                 return;
             }
@@ -4212,7 +4565,7 @@ namespace MarqueeDelete
                 return;
             }
 
-            SetPending(next);
+            SetPending(next, retainIfEmpty: true, interruptedReview: IsReviewingInterruptedDeletion);
             PlayUiSound(selectEntity: false);
         }
 

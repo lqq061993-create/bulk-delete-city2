@@ -590,6 +590,7 @@ namespace MarqueeDelete
         public const float RoadNeighborLotMargin = 20f;
         public const float RoadNeighborCenterRadius = 48f;
         public const float DisconnectedLotMargin = 32f;
+        public const float PathwayNeighborLotMargin = 12f;
         public const float ZoneableLocalConnectMargin = 8f;
         public const float BuildingRoadHeightTolerance = 4f;
 
@@ -615,6 +616,12 @@ namespace MarqueeDelete
         {
             return Math.Abs(heightDifference) <= BuildingRoadHeightTolerance &&
                    IsBuildingAdjacentToRoad(centerDistXZ, boundsDistXZ, hasNoRoadEdge);
+        }
+
+        public static bool IsRestoredBuildingPathwayCandidate(float boundsDistXZ, float heightDifference)
+        {
+            return Math.Abs(heightDifference) <= BuildingRoadHeightTolerance &&
+                   boundsDistXZ <= PathwayNeighborLotMargin;
         }
 
         public static float ComputeLocalConnectRadius(float nodeDefaultWidth, float searchDistance)
