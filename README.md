@@ -4,6 +4,8 @@
 
 > **当前发布版本**：Mod **v2.7.4**（GitHub Release **1.1**）｜ **目标游戏构建**：Cities: Skylines II `1.6.4f1`（MVID `46198354D4F94D23BF327E3C085D8B92`）
 
+[1.7.0f1 兼容性更新说明](MarqueeDelete/docs/2026-12-03-1.7.0f1-update.md)
+
 ---
 
 ## ⚠️ 重要声明与风险提示（AI 全程制作）
@@ -87,7 +89,7 @@ MarqueeDelete/
 ├── important-confirm-modal.tsx     # 重要/市政建筑二次确认弹窗
 │
 └── 【测试与校验工具链 (tests/)】
-    ├── verify_cecil.ps1            # 基于 Mono.Cecil 的 Game.dll MVID 与全符号解析校验（1,324 成员 / 390 类型 / 0 未解析）
+    ├── verify_cecil.ps1            # 基于 Mono.Cecil 的 Game.dll 构建与全符号解析校验
     ├── MarqueeDelete.Tests.cs      # 纯逻辑单元测试（3,327 项）
     ├── DeletionRegression.cs       # 拆除与过滤回归测试（285 项）
     └── harness/Program.cs          # 模拟 CS2 ECS 环境的 UndoHarness（47 个完整场景 / 386 项断言）
@@ -114,7 +116,7 @@ flowchart LR
 
 ## 三、本地构建与验证
 
-在 Windows 上准备 Cities: Skylines II 本体、Roslyn `csc.exe`、PowerShell 7、Node.js 18+ 与 .NET 8 SDK，进入 `MarqueeDelete/` 目录执行：
+准备 Cities: Skylines II 的 `Cities2_Data/Managed` 程序集、PowerShell 7、Node.js 18+ 与 .NET 8 SDK，进入 `MarqueeDelete/` 目录执行。按本机路径设置 `$game`。
 
 ```powershell
 # 1. 构建 UI 前端
@@ -123,12 +125,13 @@ npm --prefix ui ci
 npm --prefix ui run build
 
 # 2. 构建 C# 程序集
-.\build.ps1
+$game = 'D:\steam\steamapps\common\Cities Skylines II'
+.\build.ps1 -GameInstallDir $game
 
 # 3. 运行全套验证（版本一致性、Cecil 符号校验、单测/回归/ECS 沙盒）
 .\tests\verify_version_sync.ps1
-.\tests\verify_cecil.ps1
-.\tests\run_tests.ps1
+.\tests\verify_cecil.ps1 -GameInstallDir $game
+.\tests\run_tests.ps1 -GameInstallDir $game
 ```
 
 关闭游戏后可运行 `.\install.ps1` 部署到本地 Mods 目录。详细项目说明与版本策略见 [MarqueeDelete/README.md](MarqueeDelete/README.md) 与 [MarqueeDelete/VERSIONING.md](MarqueeDelete/VERSIONING.md)。

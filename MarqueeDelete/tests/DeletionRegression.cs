@@ -914,6 +914,19 @@ class DeletionRegression
             "The undo stepper refuses to emit when the rebuild tier is unavailable");
         Check(compatibilitySource.Contains("IsGroupAvailable(CompatibilityGroup.SearchAndPick)"),
             "The run gate reads the search tier rather than a fixed answer");
+        string loadSource = MethodBody(ReadSource("Mod.cs"), "public void OnLoad(", 2200);
+        var undoRegistration = System.Text.RegularExpressions.Regex.Match(loadSource,
+            @"if \(CanSubmitDeletion && CanUndoRebuild\)\s*\{([^{}]+)\}");
+        foreach (string system in new[] { "MarqueeDeleteUndoSystem", "GlobalUndoPreApplySystem", "GlobalUndoPostApplySystem" })
+        {
+            string registration = "UpdateAt<" + system + ">";
+            Check(undoRegistration.Groups[1].Value.Contains(registration) && CountOccurrences(loadSource, registration) == 1,
+                system + " may only be created when the deletion and undo boundaries are verified");
+        }
+        Check(loadSource.Contains("UpdateAt<MarqueeDeleteToolSystem>") && loadSource.Contains("UpdateAt<MarqueeDeleteUISystem>") &&
+              !undoRegistration.Groups[1].Value.Contains("UpdateAt<MarqueeDeleteToolSystem>") &&
+              !undoRegistration.Groups[1].Value.Contains("UpdateAt<MarqueeDeleteUISystem>"),
+            "The selection preview and its UI stay available without the undo systems");
         Check(toolSource.Contains("length = i > 0 ? i : 1"),
             "Roots queued before an oversized facility still go first");
         Check(!MethodBody(toolSource, "private void FinishBatchObservation()").Contains("m_OversizedRoots.Clear()"),

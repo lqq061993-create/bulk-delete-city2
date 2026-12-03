@@ -60,9 +60,13 @@ namespace MarqueeDelete
             if (RuntimeActive)
             {
                 updateSystem.UpdateAt<MarqueeDeleteToolSystem>(SystemUpdatePhase.ToolUpdate);
-                updateSystem.UpdateAt<MarqueeDeleteUndoSystem>(SystemUpdatePhase.ToolUpdate);
-                updateSystem.UpdateAt<GlobalUndoPreApplySystem>(SystemUpdatePhase.ApplyTool);
-                updateSystem.UpdateAt<GlobalUndoPostApplySystem>(SystemUpdatePhase.PostTool);
+                // Undo systems build game-specific ECS queries as soon as they are created.
+                if (CanSubmitDeletion && CanUndoRebuild)
+                {
+                    updateSystem.UpdateAt<MarqueeDeleteUndoSystem>(SystemUpdatePhase.ToolUpdate);
+                    updateSystem.UpdateAt<GlobalUndoPreApplySystem>(SystemUpdatePhase.ApplyTool);
+                    updateSystem.UpdateAt<GlobalUndoPostApplySystem>(SystemUpdatePhase.PostTool);
+                }
                 updateSystem.UpdateAt<MarqueeDeleteUISystem>(SystemUpdatePhase.UIUpdate);
             }
         }

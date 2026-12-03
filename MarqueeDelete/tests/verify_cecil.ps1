@@ -1,6 +1,7 @@
 ﻿param(
     [string]$GameInstallDir = 'D:\steam\steamapps\common\Cities Skylines II',
-    [string]$BaselineJson = ''
+    [string]$BaselineJson = '',
+    [switch]$Probe
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,6 +14,10 @@ if ($PSVersionTable.PSEdition -ne 'Core') {
     # 只写 @args 会把 -GameInstallDir / -BaselineJson 悄悄丢掉，子进程于是回落默认目录。
     $forward = @()
     foreach ($key in $PSBoundParameters.Keys) {
+        if ($key -eq 'Probe') {
+            if ($Probe) { $forward += '-Probe' }
+            continue
+        }
         $forward += ('-' + $key)
         $forward += [string]$PSBoundParameters[$key]
     }
@@ -42,53 +47,17 @@ $gameDll = Join-Path $managed 'Game.dll'
 if (-not (Test-Path -LiteralPath $dllPath)) { throw "Mod DLL not found: $dllPath" }
 if (-not (Test-Path -LiteralPath $gameDll)) { throw "Game.dll not found: $gameDll" }
 
-# 1b. 版本锚定：先确定这份证据描述的是哪个游戏构建，再谈解析结果。
-# 版本号不是从标准版本 API 读的：Game.dll 的版本字段全是 0.0.0.0，Cities2.exe 报的是
-# Unity 自己的 2022.3.71f1。这里能证明的只是「这串版本字符串出现在 Game.dll 的字节里」，
-# 它是从文件内容中提取的，不是官方版本元数据。
-$gameVersionPattern = '\d+\.\d+\.\d+f\d+ \(\d+\.\d+[^)]*\) \[\d+\.\d+\]'
-$gameVersionCandidates = @()
-try {
-    $gameVersionBytes = [System.IO.File]::ReadAllBytes($gameDll)
-    $gameVersionText = [System.Text.Encoding]::Latin1.GetString($gameVersionBytes)
-} catch {
-    Write-Host ("无法读取 " + $gameDll + " 的内容（" + $_.Exception.Message + "），拒绝写入 verification.json。") -ForegroundColor Red
-    exit 1
-}
-# 去重必须区分大小写：PowerShell 的 @{} 默认是不区分大小写的比较，所以
-# "1.6.4f1 (1097.158a)" 和 "1.6.4f1 (1097.158A)" 会被当成同一个键合并掉，
-# 两个不同的候选只剩一个，歧义检查就永远看不到它们。这里按 Ordinal 显式比较。
-$gameVersionSeen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-foreach ($match in [regex]::Matches($gameVersionText, $gameVersionPattern)) {
-    if ($gameVersionSeen.Add($match.Value)) {
-        $gameVersionCandidates += ,@($match.Value, $match.Index)
-    }
-}
-if ($gameVersionCandidates.Count -eq 0) {
-    Write-Host ("在 " + $gameDll + " 里找不到形如 1.6.4f1 (build) [rev] 的版本字符串，拒绝写入 verification.json。") -ForegroundColor Red
-    exit 1
-}
-if ($gameVersionCandidates.Count -gt 1) {
-    Write-Host ("在 " + $gameDll + " 里找到多段内容不同的版本字符串，无法确定哪一个描述本次产物，拒绝写入 verification.json：") -ForegroundColor Red
-    foreach ($candidate in $gameVersionCandidates) {
-        Write-Host ("  byte offset " + $candidate[1] + ': "' + $candidate[0] + '"')
-    }
-    exit 1
-}
-$gameVersionTextValue = $gameVersionCandidates[0][0]
-$gameVersionOffset = $gameVersionCandidates[0][1]
-$gameVersion = ([regex]::Match($gameVersionTextValue, '^\d+\.\d+\.\d+f\d+')).Value
-$gameVersionSource = 'Game.dll byte offset ' + $gameVersionOffset + ': "' + $gameVersionTextValue + '"'
-
-# 声明支持的目标版本来自 Compatibility.cs，与提取到的版本比对；两边不一致也算证据的一环。
-$declaredGameVersion = ''
+# 从运行时的同一处声明读取目标版本和指纹，避免报告与实际的写入门闩产生漂移。
 $compatSourcePath = Join-Path $root 'Compatibility.cs'
-if (Test-Path -LiteralPath $compatSourcePath) {
-    $declaredMatch = [regex]::Match((Get-Content -LiteralPath $compatSourcePath -Raw -Encoding UTF8), 'VerifiedGameVersion\s*=\s*"([^"]+)"')
-    if ($declaredMatch.Success) { $declaredGameVersion = $declaredMatch.Groups[1].Value }
+$compatSource = Get-Content -LiteralPath $compatSourcePath -Raw -Encoding UTF8
+$declaredVersions = [regex]::Matches($compatSource, 'VerifiedGameVersion\s*=\s*"([^"]*)"')
+$declaredMvids = [regex]::Matches($compatSource, 'VerifiedGameMvid\s*=\s*"([^"]*)"')
+if ($declaredVersions.Count -ne 1 -or $declaredVersions[0].Groups[1].Value -notmatch '^\d+\.\d+\.\d+f\d+$' -or
+    $declaredMvids.Count -ne 1 -or $declaredMvids[0].Groups[1].Value -notmatch '^[0-9A-Fa-f]{32}$') {
+    throw "Cannot determine the declared game version and MVID from $compatSourcePath."
 }
-$gameVersionMatchesDeclared = ($declaredGameVersion -ne '') -and ($gameVersion -eq $declaredGameVersion)
-
+$declaredGameVersion = $declaredVersions[0].Groups[1].Value
+$declaredMvid = $declaredMvids[0].Groups[1].Value.ToUpperInvariant()
 
 # 2. 加载 Cecil 反射器
 $cecilAsm = [System.Reflection.Assembly]::LoadFrom((Join-Path $managed 'Colossal.Mono.Cecil.dll'))
@@ -105,7 +74,21 @@ $readerParams.AssemblyResolver = $resolver
 $modAsm = $asmDefType::ReadAssembly($dllPath, $readerParams)
 $gameAsm = $asmDefType::ReadAssembly($gameDll, $readerParams)
 
+# Game.dll 的标准程序集版本为 0.0.0.0，实际游戏版本存放在这个属性中。
+$versionAttributes = @($gameAsm.CustomAttributes | Where-Object { $_.AttributeType.FullName -ceq 'Colossal.VersionInternalAttribute' })
+$gameVersionText = if ($versionAttributes.Count -eq 1 -and $versionAttributes[0].ConstructorArguments.Count -gt 0) {
+    [string]$versionAttributes[0].ConstructorArguments[0].Value
+} else { '' }
+$gameVersion = ([regex]::Match($gameVersionText, '^\d+\.\d+\.\d+f\d+(?=\s|$)')).Value
+$gameVersionSource = 'Game.dll Colossal.VersionInternalAttribute: "' + $gameVersionText + '"'
 $mvid = $gameAsm.MainModule.Mvid.ToString('N').ToUpperInvariant()
+$gameBuildMatchesDeclared = $gameVersion -ceq $declaredGameVersion -and $mvid -ceq $declaredMvid
+
+# 证据也要匹配编译后实际使用的目标，避免修改源码后把旧的 dist DLL 当成新产物。
+$artifactCompatibility = $modAsm.MainModule.GetType('MarqueeDelete.Compatibility')
+$builtGameVersion = ($artifactCompatibility.Fields | Where-Object { $_.Name -ceq 'VerifiedGameVersion' -and $_.IsLiteral }).Constant
+$builtGameMvid = ($artifactCompatibility.Fields | Where-Object { $_.Name -ceq 'VerifiedGameMvid' -and $_.IsLiteral }).Constant
+$modTargetMatchesDeclared = $declaredGameVersion -ceq $builtGameVersion -and $declaredMvid -ieq $builtGameMvid
 $gameHash = (Get-FileHash $gameDll -Algorithm SHA256).Hash
 $modHash = (Get-FileHash $dllPath -Algorithm SHA256).Hash
 
@@ -217,7 +200,10 @@ Write-Host "================================================================" -F
 
 Write-Host "`n[1. 游戏构建与程序集]" -ForegroundColor Yellow
 Write-Host ("  游戏安装/Managed目录 : " + $managed)
+Write-Host ("  游戏版本（Game.dll） : " + $(if ($gameVersion) { $gameVersion } else { '未知' }))
 Write-Host ("  Game MVID           : " + $mvid)
+Write-Host ("  声明的游戏构建       : " + $declaredGameVersion + " (" + $declaredMvid + ")")
+Write-Host ("  DLL 内置兼容目标     : " + $(if ($builtGameVersion -and $builtGameMvid) { "$builtGameVersion ($builtGameMvid)" } else { '未知' }))
 Write-Host ("  Game.dll SHA256     : " + $gameHash)
 Write-Host ("  Mod.dll SHA256      : " + $modHash)
 
@@ -233,7 +219,7 @@ if ($diff.hasBaseline) {
     Write-Host ("  成员引用差异 (Members): {0:+0;-0;+0} (基线: {1} -> 当前: {2})" -f $diff.memberDiff, $diff.prevResolvedMembers, $resolvedMembers)
     Write-Host ("  类型引用差异 (Types)  : {0:+0;-0;+0} (基线: {1} -> 当前: {2})" -f $diff.typeDiff, $diff.prevResolvedTypes, $resolvedTypes)
 } else {
-    Write-Host "  未找到历史 baseline (verification.json)，本次作为全新基线记录。"
+    Write-Host "  未找到可对比的历史基线。"
 }
 
 Write-Host "`n[4. 四组兼容边界状态评估 (Compatibility Boundaries)]" -ForegroundColor Yellow
@@ -241,7 +227,7 @@ $groups = @('SearchAndPick', 'DeletionSubmit', 'UndoRebuild', 'UIAccess')
 foreach ($g in $groups) {
     $unresolvedInGroup = @($unresolvedList | Where-Object { $_.FeatureGroup -eq $g })
     if ($unresolvedInGroup.Count -eq 0) {
-        if ($mvid -eq '46198354D4F94D23BF327E3C085D8B92') {
+        if ($gameBuildMatchesDeclared -and $modTargetMatchesDeclared) {
             Write-Host ("  [{0,-14}] : 已验证 (Verified) - 符号完整且构建完全匹配" -f $g) -ForegroundColor Green
         } else {
             if ($g -eq 'DeletionSubmit' -or $g -eq 'UndoRebuild') {
@@ -265,6 +251,24 @@ if ($unresolvedList.Count -eq 0) {
     }
 }
 Write-Host "================================================================`n" -ForegroundColor Cyan
+
+# 探测新补丁时保留符号报告，但不生成可供安装或发布使用的兼容证据。
+if ($unresolvedList.Count -gt 0) {
+    Write-Host ("校验未通过（unresolved " + $unresolvedList.Count + " 项），未写入 verification.json。") -ForegroundColor Red
+    exit 1
+}
+if ($Probe) {
+    Write-Host "探测完成，仅报告符号解析结果，未写入 verification.json。"
+    exit 0
+}
+if (-not $gameBuildMatchesDeclared) {
+    Write-Host "游戏版本或 MVID 与 Compatibility.cs 声明不一致，未写入 verification.json。使用 -Probe 查看待适配构建。" -ForegroundColor Red
+    exit 1
+}
+if (-not $modTargetMatchesDeclared) {
+    Write-Host "模组 DLL 内置的版本或 MVID 与 Compatibility.cs 声明不一致，未写入 verification.json。请重新编译。" -ForegroundColor Red
+    exit 1
+}
 
 # 6. 回写 verification.json
 $modMetaPath = Join-Path $root 'mod.json'
@@ -297,7 +301,7 @@ $ver = [ordered]@{
     GameMvid = $mvid
     GameHash = $gameHash
     ModHash = $modHash
-    builtWith = 'roslyn csc.exe (net472)'
+    builtWith = 'Roslyn csc (game Managed references)'
     resolvedMemberReferences = $resolvedMembers
     resolvedTypeReferences = $resolvedTypes
     unresolvedMemberReferences = $unresolvedList.Count
@@ -313,16 +317,9 @@ $ver = [ordered]@{
     verifiedByThisRun = @(
         ('Cecil resolution against the installed Managed assemblies: ' + $resolvedMembers + ' member refs, ' + $resolvedTypes + ' type refs, ' + $unresolvedList.Count + ' unresolved'),
         ('Game MVID read from the installed Game.dll: ' + $mvid + ' (' + $(if ($diff.hasBaseline) { 'recorded baseline match: ' + (-not $diff.mvidChanged) } else { 'no baseline recorded, nothing to compare against' }) + ')'),
-        ('Game version string extracted from Game.dll (not official version metadata): ' + $gameVersionSource + ' (declared supported target ' + $(if ($declaredGameVersion -ne '') { $declaredGameVersion + ', match: ' + $gameVersionMatchesDeclared } else { 'not declared in Compatibility.cs, cannot compare' }) + ')'),
+        ($gameVersionSource + ' (matches declared and compiled target ' + $declaredGameVersion + ')'),
         ('Artifact hash of dist\MarqueeDelete.dll: ' + $modHash)
     )
-}
-
-# verification.json 是「这个具体产物通过校验」的声明。校验没通过就不写：失败时留下它，
-# 会让 install.ps1 把一份假的「已校验」证据装进游戏。宁可没有这个文件，也不要一份假的。
-if ($unresolvedList.Count -gt 0) {
-    Write-Host ("校验未通过（unresolved " + $unresolvedList.Count + " 项），未写入 verification.json。") -ForegroundColor Red
-    exit 1
 }
 
 $ver | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $root 'verification.json') -Encoding UTF8

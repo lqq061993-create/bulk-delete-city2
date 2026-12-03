@@ -67,13 +67,14 @@
 
 ## 三、本地构建
 
-在 Windows 上准备游戏本体、Roslyn `csc.exe`、PowerShell 7、Node.js 18+ 与 .NET 8 SDK。先根据本机环境核对 `build.ps1` 中的 `$managed` 与 `$csc` 路径，然后在 `MarqueeDelete/` 目录运行：
+准备游戏的 `Cities2_Data/Managed` 程序集、PowerShell 7、Node.js 18+ 与 .NET 8 SDK。在 `MarqueeDelete/` 目录运行，按本机路径设置 `$game`。可用 `-CscPath` 指定 Roslyn 编译器。
 
 ```powershell
 $env:CSII_USERDATAPATH = Join-Path $PWD.Path 'dist\_ui_stage'
 npm --prefix ui ci
 npm --prefix ui run build
-.\build.ps1
+$game = 'D:\steam\steamapps\common\Cities Skylines II'
+.\build.ps1 -GameInstallDir $game
 ```
 
 关闭游戏后可运行 `.\install.ps1` 安装构建产物。
@@ -84,14 +85,16 @@ npm --prefix ui run build
 dotnet restore .\tests\MarqueeDelete.Tests.csproj
 dotnet restore .\tests\DeletionRegression.csproj
 .\tests\verify_version_sync.ps1
-.\tests\verify_cecil.ps1
-.\tests\run_tests.ps1
+.\tests\verify_cecil.ps1 -GameInstallDir $game
+.\tests\run_tests.ps1 -GameInstallDir $game
 ```
 
-当前离线验证基线（v2.7.4）：
-- `verify_cecil.ps1`：1,324 个成员引用 / 390 个类型引用 / 0 未解析
+新游戏补丁可先用 `verify_cecil.ps1 -GameInstallDir $game -Probe` 报告游戏版本、MVID 和符号解析结果。该模式保留原有 `verification.json`。
+
+当前源码验证基线（游戏 1.6.4f1）：
+- `verify_cecil.ps1`：1,325 个成员引用 / 390 个类型引用 / 0 未解析
 - `MarqueeDelete.Tests`：3,327 passed, 0 failed
-- `DeletionRegression`：285 passed
+- `DeletionRegression`：290 passed
 - `UndoHarness`：47 scenarios, 386 checks passed
 
 更多使用细节参见 [使用说明](使用说明.md) 与 [版本策略](VERSIONING.md)。
