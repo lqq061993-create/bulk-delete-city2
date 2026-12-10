@@ -94,6 +94,7 @@ namespace MarqueeDelete
         public const float DefaultAlphaMarqueeFill = 0.09f;
         public const float DefaultAlphaBuildingFill = 0.56f;
         public const float DefaultAlphaOutline = 0.90f;
+        internal const double OverlayColorCycleSeconds = 12.0;
 
         public static ColorPaletteData CreateDefaultPalette()
         {
@@ -167,6 +168,30 @@ namespace MarqueeDelete
             }
 
             return raw;
+        }
+
+        internal static (float Red, float Green, float Blue, float Alpha) SampleMarqueeFill(
+            double seconds, Rgb24 tint, float configuredAlpha)
+        {
+            const double fullTurn = 2.0 * Math.PI;
+            const double thirdTurn = fullTurn / 3.0;
+            const float baseLevel = 0.71f;
+            const float colorRange = 0.17f;
+            const float tintWeight = 0.22f;
+            const float maxAlpha = 0.28f;
+            double phase = (seconds % OverlayColorCycleSeconds) * (fullTurn / OverlayColorCycleSeconds);
+
+            float red = baseLevel + colorRange * (float)Math.Cos(phase);
+            float green = baseLevel + colorRange * (float)Math.Cos(phase - thirdTurn);
+            float blue = baseLevel + colorRange * (float)Math.Cos(phase + thirdTurn);
+
+            // Keep perceived brightness steady as the hue cycles, then apply the layer's configured tint.
+            float adjustment = baseLevel - (0.2126f * red + 0.7152f * green + 0.0722f * blue);
+            return (
+                (red + adjustment) * (1f - tintWeight) + tint.R * (tintWeight / 255f),
+                (green + adjustment) * (1f - tintWeight) + tint.G * (tintWeight / 255f),
+                (blue + adjustment) * (1f - tintWeight) + tint.B * (tintWeight / 255f),
+                Math.Min(NormalizeAlpha(configuredAlpha, DefaultAlphaMarqueeFill), maxAlpha));
         }
 
         public static void Sanitize(ColorPaletteData palette)

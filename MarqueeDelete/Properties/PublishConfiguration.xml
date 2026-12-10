@@ -1,7 +1,7 @@
 <Publish>
 	<ModId Value="167502" />
 	<DisplayName Value="Bulk Delete · 批量删除" />
-	<ShortDescription Value="批量删除 · Bulk Delete：矩形/多边形/笔画框选、精细筛选、全局撤回（DeepSeek/GPT/Gemini AI 全程制作） | Box/polygon/freehand bulk delete, filters &amp; global undo (AI-made)." />
+	<ShortDescription Value="批量删除 · Bulk Delete：矩形/多边形/笔画/涂抹笔刷框选、实时预览、原版风UI、精细筛选、全局撤回（DeepSeek/GPT/Gemini AI 全程制作） | Box/polygon/freehand/brush bulk delete, live preview, game-style UI, filters &amp; global undo (AI-made)." />
 	<LongDescription>**批量删除 · Bulk Delete**
 
 ### ⚠️ 重要声明与风险提示（AI 全程制作）
@@ -23,7 +23,8 @@
 
 **批量删除 · Bulk Delete** 用于替代原版繁琐的逐个拆除操作，支持成片框选清理、精细过滤与上一步操作撤回：
 
-- **三种框选模式**：支持**矩形**（跟随镜头或锁定正南北）、**多边形**（最多 64 顶点）与**自由笔画**选区，实时显示面积、周长与格数；锁定选区后可**左键补选、右键剔除**。
+- **四种框选模式与实时预览**：支持**矩形**（跟随镜头或锁定正南北）、**多边形**（最多 64 顶点）、**自由笔画**与**笔刷涂抹**（圆形/方形/五角星，8–128m 可调，支持多笔叠加）；绘制期间实时高亮预览候选目标，选区填充采用柔和半透明渐变覆盖层；锁定选区后可**左键补选、右键剔除**。
+- **经典 / 原版风界面切换**：支持在经典深色面板与贴合游戏原生风格之间一键切换。
 - **精细筛选与安全保护**：支持按**建筑分区**（住宅/商业/工业/办公/服务）与**资产类型**（道路管网、树木、摆件、贴花、地表、车辆市民等）过滤；联动原版地下视图；默认开启删除确认、重点/市政建筑二次确认，自动保护地图边缘外部连接与行政区。
 - **独立全局撤回与分步恢复**：支持 **`Ctrl+Z` 一键撤回上一步**，覆盖批量删除、新建建造、推土机单删、道路/建筑升级替换、分区涂刷与地形改造；道路撤回尽量原地复原以减少相邻路网重连，建筑支持一键原子重建。
   - *撤回边界说明*：撤回仅尽力恢复几何与基础属性，**不还原住户、就业、经济等模拟状态**，车辆与市民不支持撤回。重要操作请以读档为准。
@@ -51,7 +52,8 @@
 
 **Bulk Delete** replaces tedious single-click bulldozing with fast area selection, granular filtering, and step-by-step undo:
 
-- **Three Selection Modes**: **Box** (camera-aligned or North-South locked), **Polygon** (up to 64 vertices), and **Freehand Stroke** with live area/perimeter readouts. Fine-tune selections with left-click add / right-click remove.
+- **Four Selection Modes &amp; Live Preview**: **Box** (camera-aligned or North-South locked), **Polygon** (up to 64 vertices), **Freehand Stroke**, and **Brush Painting** (Circle/Square/5-Point Star, 8–128 m, additive multi-stroke) with live preview highlights during drawing and a smooth translucent gradient overlay. Fine-tune locked selections with left-click add / right-click remove.
+- **Classic / Game-Style UI Switcher**: Switch between the classic dark panel and a native CS2 game-style panel directly in the toolbar.
 - **Filters &amp; Safety Guards**: Filter by zone type (R/C/I/O/Service) and asset category (roads/networks, trees, props, decals, surfaces, vehicles/citizens). Follows the vanilla underground toggle, confirms before deletion (with a second confirmation listing service/unique buildings), and protects outside connections &amp; districts.
 - **Standalone Global Undo (`Ctrl+Z`) &amp; Selective Restore**: Undo your previous bulk delete, build, bulldoze, road/building upgrade or replacement, zone painting, or terrain edit. Adjacent roads are restored in-place where possible, and buildings rebuild atomically.
   - *Scope note*: Undo restores geometry and basic properties only — households, jobs, economy, vehicles, and citizens are not restored. Always keep manual saves for critical rollbacks.
@@ -66,7 +68,7 @@
 	<Screenshot Value="Properties/Screenshots/06-global-undo-ingame.jpg" />
 	<Screenshot Value="Properties/Screenshots/07-settings-panel.jpg" />
 	<Tag Value="Code Mod" />
-  <ModVersion Value="2.7.6" />
+  <ModVersion Value="2.8.0" />
 	<GameVersion Value="1.7*" />
-	<ChangeLog>修复版本更新导致的一系列bug</ChangeLog>
+	<ChangeLog>v2.8.0：新增涂抹笔刷框选模式（圆/方/五角星，8-128m，支持多笔叠加与地形贴合覆盖层）、绘制中实时预览与半透明渐变选区填充、经典/原版风 UI 样式一键切换；保留完整内置全局撤回与分步恢复。</ChangeLog>
 </Publish>

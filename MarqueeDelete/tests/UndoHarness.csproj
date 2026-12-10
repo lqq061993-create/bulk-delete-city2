@@ -17,6 +17,8 @@
     <Compile Include="../GlobalUndoPolicy.cs" Link="GlobalUndoPolicy.cs"/>
     <Compile Include="../SelectiveUndoLogic.cs" Link="SelectiveUndoLogic.cs"/>
     <Compile Include="../UndoBatchPolicy.cs" Link="UndoBatchPolicy.cs"/>
+    <Compile Include="../BrushGeometry.cs" Link="BrushGeometry.cs"/>
+    <Compile Include="../BrushSelection.cs" Link="BrushSelection.cs"/>
     <Compile Include="../SelectionLogic.cs" Link="SelectionLogic.cs"/>
   </ItemGroup>
   <ItemGroup>

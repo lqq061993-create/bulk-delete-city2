@@ -6,6 +6,7 @@ import { Button, Tooltip } from "cs2/ui";
 import {
     active$,
     applyFilterPreset,
+    BRUSH_SELECTION_MODE,
     canUse$,
     clearAllFilters,
     clearCustomPreset,
@@ -21,6 +22,7 @@ import {
     countProps$,
     countResidential$,
     countTrees$,
+    gameStyle$,
     globalUndoPanelOpen$,
     importantModalOpen$,
     optPanelGlow$,
@@ -119,7 +121,7 @@ export const ALL_PRELOAD_ICONS: string[] = [
     ICON_MOVING,
 ];
 
-export function BulldozeMarqueeSection(): JSX.Element {
+export function BulldozeMarqueeSection({ gameStyle }: { gameStyle: boolean }): JSX.Element {
     const state = useMarqueeToolbarState();
     const palette = useColorPalette();
     const colorModalOpen = useColorModalOpen();
@@ -134,6 +136,7 @@ export function BulldozeMarqueeSection(): JSX.Element {
     const [netSubOpen, setNetSubOpen] = React.useState(false);
     const [modeInfoOpen, setModeInfoOpen] = React.useState(false);
     const [activeTab, setActiveTab] = React.useState<PanelTabId>("targets");
+    const portalStyle = gameStyle ? styles.gameStyle : undefined;
 
     const handleCategoryClick = (key: string, enabled: boolean, e?: any) => {
         if (editingRoadFacilities) return;
@@ -297,6 +300,7 @@ export function BulldozeMarqueeSection(): JSX.Element {
                         {state.selectionMode === 0 && t("MarqueeDelete.DescSelectionModeRect", "Rectangle selection: drag to box-select, or click once to quick-pick a cell.")}
                         {state.selectionMode === 1 && t("MarqueeDelete.DescSelectionModePolygon", "Polygon selection: click to add vertices, click start or press Enter to close (max 64).")}
                         {state.selectionMode === 2 && t("MarqueeDelete.DescSelectionModeFreehand", "Freehand stroke selection: hold left mouse button to draw, release to auto-close.")}
+                        {state.selectionMode === BRUSH_SELECTION_MODE && t("MarqueeDelete.DescSelectionModeBrush", "Hold the left mouse button to paint and preview targets. Release to lock the stroke, and paint again to add to it.")}
                     </div>
                     <div className={styles.modeInfoHotkeys}>
                         <span className={styles.modeInfoHotkeyTag}>Ctrl+Shift+X {t("MarqueeDelete.HotkeyToggleTool", "Toggle Bulk Delete")}</span>
@@ -630,7 +634,7 @@ export function BulldozeMarqueeSection(): JSX.Element {
 
     return (
         <React.Fragment>
-            <div className={state.options.panelGlow ? styles.marqueePanelGlow : styles.marqueePanel}>
+            <div className={state.options.panelGlow && !gameStyle ? styles.marqueePanelGlow : styles.marqueePanel}>
                 <MarqueeHeader
                     active={state.active}
                     dragging={state.dragging}
@@ -638,6 +642,7 @@ export function BulldozeMarqueeSection(): JSX.Element {
                     compatCanUndo={state.compatCanUndo}
                     colorModalOpen={colorModalOpen}
                     modeInfoOpen={modeInfoOpen}
+                    gameStyle={gameStyle}
                     activeTab={activeTab}
                     undo={state.undo}
                     isZh={isZh}
@@ -659,9 +664,9 @@ export function BulldozeMarqueeSection(): JSX.Element {
                     t={t}
                 />
             </div>
-            {state.active && <BorderDimensionLabels underground={state.underground} t={t} />}
-            {state.active && importantModalOpen && <ImportantConfirmModal t={t} />}
-            {colorModalOpen && !importantModalOpen && <ColorPaletteModal t={t} />}
+            {state.active && <BorderDimensionLabels underground={state.underground} className={portalStyle} t={t} />}
+            {state.active && importantModalOpen && <ImportantConfirmModal className={portalStyle} t={t} />}
+            {colorModalOpen && !importantModalOpen && <ColorPaletteModal className={portalStyle} t={t} />}
         </React.Fragment>
     );
 }
@@ -695,7 +700,9 @@ export function extendMouseToolOptions(Component: React.ComponentType<any>): (pr
     return function MarqueeMouseToolOptions(props: any): JSX.Element {
         const canUse = useValue(canUse$);
         const active = useValue(active$);
-        const panelGlow = useValue(optPanelGlow$);
+        const gameStyle = useValue(gameStyle$);
+        const glowEnabled = useValue(optPanelGlow$);
+        const panelGlow = glowEnabled && !gameStyle;
         const activeTool = useValue(tool.activeTool$);
         const id = activeTool ? activeTool.id : "";
         const isBulkToolContext = canUse && (active || id === tool.BULLDOZE_TOOL || id === "Marquee Delete");
@@ -797,7 +804,11 @@ export function extendMouseToolOptions(Component: React.ComponentType<any>): (pr
         return (
             <div
                 ref={stackRef}
-                className={panelGlow ? styles.toolOptionsStackGlow : styles.toolOptionsStack}
+                className={
+                    panelGlow
+                        ? styles.toolOptionsStackGlow
+                        : `${styles.toolOptionsStack}${gameStyle ? ` ${styles.gameStyle}` : ""}`
+                }
             >
                 {panelGlow && <div ref={topRibbonRef} className={styles.geminiTopGlow} />}
                 <div
@@ -806,7 +817,7 @@ export function extendMouseToolOptions(Component: React.ComponentType<any>): (pr
                 >
                     <MemoOriginalOptions {...props} />
                 </div>
-                <MemoBulldozeMarqueeSection />
+                <MemoBulldozeMarqueeSection gameStyle={gameStyle} />
                 {panelGlow && <div ref={bottomRibbonRef} className={styles.geminiBottomGlow} />}
             </div>
         );

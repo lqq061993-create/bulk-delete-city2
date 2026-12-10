@@ -3,7 +3,7 @@
 ![Bulk Delete Cover](Properties/Thumbnail.png)
 
 `MarqueeDelete` 是《城市：天际线 II》（Cities: Skylines II）的批量拆除与独立全局撤回模组。  
-当前版本为 **v2.7.6**，兼容与符号校验基于游戏 **1.7.0f1** 及 **Park Adventures DLC**（MVID `A60B64069C4247A2B6FEFC4CB2D36E3D`）。
+当前版本为 **v2.8.0**，兼容与符号校验基于游戏 **1.7.0f1** 及 **Park Adventures DLC**（MVID `A60B64069C4247A2B6FEFC4CB2D36E3D`）。
 
 ---
 
@@ -24,7 +24,7 @@
 
 ## 一、功能特性
 
-1. **三种选区方式与精细微调**：支持矩形（跟随镜头/锁定正南北）、多边形（最多 64 顶点）与自由笔画选区，实时计算面积、周长与格数；锁定选区后可左键补选、右键剔除。
+1. **四种选区方式、实时预览与精细微调**：支持矩形（跟随镜头/锁定正南北）、多边形（最多 64 顶点）、自由笔画与**笔刷涂抹**（圆形/方形/五角星，8–128m，多笔叠加）；绘制期间实时高亮预览候选目标，选区采用柔和半透明渐变覆盖层；锁定选区后可左键补选、右键剔除。
 2. **资产/分区过滤与路口设施独立移除**：支持五大建筑分区与六类静态资产筛选；在地面视图展开 **管网细分 → 路口设施**，可单独移除或批量清理普通路口的红绿灯与过街斑马线。
 3. **多重安全防线**：联动原版地下视图；默认开启删除确认，包含市政/独特/重点建筑时弹出名录二次确认；自动保护地图边缘外部连接、行政区与地图边界区块。
 4. **独立全局撤回（`Ctrl+Z`）与选择性分步恢复**：
@@ -32,7 +32,7 @@
    - 道路撤回支持血缘对账与原地复原（处理 `Combine` 延长合并、`Replace` 替身替换与 `Split` 中段拆分保留两半段，并对二次接路提供拓扑保护）；
    - 建筑支持与原生 `Prefab` 一致的 `SubNet` 原子重建；
    - 撤回仅恢复几何与基础属性，不还原住户、就业、经济、车辆与市民模拟状态。
-5. **高亮配色自定义**：18 项高亮颜色、3 项透明度滑块与 4 套内置预设（含色盲友好模式）。
+5. **经典 / 原版风界面切换与高亮配色自定义**：支持工具栏一键切换「经典 / 原版风」UI 样式；提供 18 项高亮颜色、3 项透明度滑块与 4 套内置预设（含色盲友好模式）。
 
 ---
 
@@ -45,9 +45,9 @@
 - **`Settings.cs` / `Localization.cs`**：持久化设置项、全局撤回历史深度与快捷键绑定（`Ctrl+Z`）、中英本地化词条。
 
 ### 2. 选区、渲染与拆除管线
-- **`MarqueeDeleteToolSystem.cs`**：核心 `ToolSystem`，管理选区输入、微调、确认弹窗、分帧预算拆除与恢复状态。
-- **`Selection.cs` / `SelectionLogic.cs`**：矩形/多边形/自由笔画空间拾取、顶点简化与纯逻辑校验。
-- **`BuildingOverlay.cs` / `AssetOverlay.cs` / `AssetOverlayLogic.cs`**：建筑分区轮廓与高亮覆盖层渲染（按图元预算动态合批/抽稀）。
+- **`MarqueeDeleteToolSystem.cs` / `LiveSelectionPreview.cs`**：核心 `ToolSystem`，管理选区输入、绘制中实时预览、微调、确认弹窗、分帧预算拆除与恢复状态。
+- **`Selection.cs` / `SelectionLogic.cs` / `BrushGeometry.cs` / `BrushSelection.cs`**：矩形/多边形/自由笔画/涂抹笔刷空间拾取、顶点简化与纯逻辑校验。
+- **`BuildingOverlay.cs` / `AssetOverlay.cs` / `AssetOverlayLogic.cs` / `BrushOverlay.cs` / `BrushOverlayGeometry.cs`**：建筑分区轮廓、笔刷无叠色覆盖层与资产高亮覆盖层渲染（按图元预算与视锥裁剪动态抽稀）。
 - **`Cascade.cs` / `DeletionPolicies.cs` / `RoadFacilities.cs`**：级联依赖闭包计算（`Owner`、`Attached`、`SubNet`、`SubArea` 与边界节点保护）、重点建筑识别及路口设施修改。
 
 ### 3. 全局撤回与选择性恢复引擎

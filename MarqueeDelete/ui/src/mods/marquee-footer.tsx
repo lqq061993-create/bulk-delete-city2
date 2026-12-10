@@ -1,6 +1,7 @@
 import React from "react";
 import { Button, Tooltip } from "cs2/ui";
 import {
+    BRUSH_SELECTION_MODE,
     cancelUndo,
     clearSelection,
     confirmDelete,
@@ -618,13 +619,19 @@ export function MarqueeFooter(props: {
     const focusDisabledKey = vanillaRefs.FOCUS_DISABLED;
     const FocusDisabledComp = vanillaRefs.FocusDisabled;
 
-    const hasPending = !sel.dragging && sel.pending && sel.count > 0;
+    const isBrushMode = sel.selectionMode === BRUSH_SELECTION_MODE;
+    const isBrushDrawing = sel.brushDrawing;
+    const isPolyDraft = sel.selectionMode === 1 && sel.polygonVertexCount > 0;
+    const isFreehandLive = sel.freehandDrawing;
+    const isDrafting = sel.dragging || isBrushDrawing || isPolyDraft || isFreehandLive;
+    const hasPending = !isDrafting && sel.pending && sel.count > 0;
     const hasInterruptedDeletion = sel.interruptedDeletionCount > 0;
     const needsRemainingReview = sel.notice === "deletion_changed";
     const partialUndoNotice = "undo_capture_limit|";
     const needsPartialUndoConfirmation = sel.notice.startsWith(partialUndoNotice);
     const partialUndoRevision = Number(sel.notice.slice(partialUndoNotice.length));
-    const directDelete = !editingRoadFacilities && !sel.confirm && !hasInterruptedDeletion && !needsPartialUndoConfirmation;
+    const directDelete = !isBrushMode && sel.shapeMode !== BRUSH_SELECTION_MODE &&
+        !editingRoadFacilities && !sel.confirm && !hasInterruptedDeletion && !needsPartialUndoConfirmation;
 
     React.useEffect(() => {
         if (!active || !hasPending || sel.dragging || modalOpen) {
@@ -829,10 +836,14 @@ export function MarqueeFooter(props: {
     })();
 
     const hasHiddenRetainedEdits =
-        !sel.dragging && !hasPending && (sel.notice.startsWith("hidden_retained|") || sel.notice === "hidden_box");
+        !isDrafting && !hasPending && (sel.notice.startsWith("hidden_retained|") || sel.notice === "hidden_box");
 
-    const isPolyDraft = sel.selectionMode === 1 && sel.polygonVertexCount > 0;
-    const isFreehandLive = sel.freehandDrawing;
+    const livePreviewLabel = sel.livePreviewStatus > 0
+        ? (sel.livePreviewStatus === 2
+            ? t("MarqueeDelete.LivePreviewPartialCount", "Previewed {0} (partial)")
+            : t("MarqueeDelete.LivePreviewCount", "Previewed {0}")).replace("{0}", String(sel.count))
+        : null;
+    const livePreviewBadge = livePreviewLabel && <span className={styles.dimensionPill}>{livePreviewLabel}</span>;
 
     const polygonCapBanner = sel.polygonVertexLimitReached ? (
         <div className={styles.vertexCapBanner}>
@@ -851,7 +862,7 @@ export function MarqueeFooter(props: {
         ) : null;
 
     const shapeInvalidBanner =
-        sel.shapeInvalid && !sel.dragging && !sel.freehandDrawing ? (
+        sel.shapeInvalid && !isDrafting ? (
             <div className={styles.shapeInvalidBanner}>
                 <span>{t("MarqueeDelete.ShapeInvalidWarn", "Selection area too small (< 1 m²) or degenerate — shape discarded.")}</span>
             </div>
@@ -868,7 +879,9 @@ export function MarqueeFooter(props: {
             </div>
         ) : null;
 
-    const idleCompactHint = editingRoadFacilities
+    const idleCompactHint = isBrushMode
+        ? t("MarqueeDelete.HintBrushIdle", "Click or drag with the left mouse button to paint a selection.")
+        : editingRoadFacilities
         ? t("MarqueeDelete.RoadFacilitySelectHint", "Draw around the feature you want to remove.")
         : directDelete
         ? t("MarqueeDelete.HintConfirmOffIdle", "Confirm OFF: Drag and release to delete directly (no secondary confirmation)")
@@ -893,7 +906,7 @@ export function MarqueeFooter(props: {
                 {polygonSnapBanner}
                 {shapeInvalidBanner}
                 {shapeSimplifiedBanner}
-                {hasInterruptedDeletion && !sel.dragging && !isFreehandLive && !isPolyDraft && (
+                {hasInterruptedDeletion && !isDrafting && (
                     <div className={styles.interruptedCard}>
                         <span className={styles.interruptedSummaryText}>
                             {sel.reviewingInterruptedDeletion
@@ -936,6 +949,7 @@ export function MarqueeFooter(props: {
                     </div>
                 )}
 
+                {isDrafting && !sel.dragging && filterHintBanner}
                 {isPolyDraft && (
                     <div className={styles.polygonDraftRow}>
                         <div className={styles.polygonDraftLeft}>
@@ -950,6 +964,7 @@ export function MarqueeFooter(props: {
                                     .replace("{0}", String(sel.polygonVertexCount))
                                     .replace("{1}", String(sel.polygonVertexLimit))}
                             </span>
+                            {livePreviewBadge}
                         </div>
                         <span className={styles.compactHint}>
                             {sel.polygonVertexCount < 3
@@ -964,6 +979,7 @@ export function MarqueeFooter(props: {
                         <div className={styles.freehandBadge}>
                             <div className={styles.freehandDot} />
                             <span>{t("MarqueeDelete.StatusFreehandDrawing", "Drawing")}</span>
+                            {livePreviewBadge}
                             {dimensionPillNode}
                         </div>
                         <span className={styles.compactHint}>
@@ -972,7 +988,20 @@ export function MarqueeFooter(props: {
                     </div>
                 )}
 
-                {!sel.dragging && !isFreehandLive && !hasPending && (
+                {isBrushDrawing && (
+                    <div className={styles.freehandDrawBar}>
+                        <div className={styles.freehandBadge}>
+                            <div className={styles.freehandDot} />
+                            <span>{t("MarqueeDelete.StatusBrushDrawing", "Painting")}</span>
+                            {livePreviewBadge}
+                        </div>
+                        <span className={styles.compactHint}>
+                            {t("MarqueeDelete.HintBrushDrawing", "Release to lock this stroke. Press Esc to cancel it.")}
+                        </span>
+                    </div>
+                )}
+
+                {!isDrafting && !hasPending && (
                     <div>
                         {filterHintBanner}
                         {selectionNoticeBanner}
@@ -1040,7 +1069,7 @@ export function MarqueeFooter(props: {
                             <div className={styles.summaryLeft}>
                                 <div className={underground ? styles.statusDotUnderground : styles.statusDot} />
                                 <span className={styles.summaryMainText}>
-                                    {t("MarqueeDelete.StatusDragging", "Selecting")}: {sel.count}
+                                    {livePreviewLabel ?? `${t("MarqueeDelete.StatusDragging", "Selecting")}: ${sel.count}`}
                                 </span>
                                 {dimensionPillNode}
                                 {sel.cascadeCount > sel.count && (

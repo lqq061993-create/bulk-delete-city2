@@ -198,9 +198,10 @@ function hexWithAlphaCss(hex: string, alpha: number): string {
 }
 
 export function ColorPaletteModal(props: {
+    className?: string;
     t: (id: string, fallback: string) => string;
 }): JSX.Element {
-    const { t } = props;
+    const { className, t } = props;
     const palette = useColorPalette();
     const [activeGroupId, setActiveGroupId] = useState<string>(COLOR_GROUPS[0].id);
     const [selectedKey, setSelectedKey] = useState<ColorKey>("marqueeGroundBorder");
@@ -351,7 +352,7 @@ export function ColorPaletteModal(props: {
     const modalNode = (
         <div
             ref={cardRef}
-            className={styles.colorDockedCard}
+            className={className ? `${styles.colorDockedCard} ${className}` : styles.colorDockedCard}
             onMouseDown={(e) => e.stopPropagation()}
         >
             <div

@@ -49,6 +49,8 @@ namespace MarqueeDelete
         internal readonly HashSet<Entity> ManuallyAdded = new HashSet<Entity>();
         internal HashSet<Entity> DeferredNodes;
         internal int RawHits;
+        internal bool PreviewLimited;
+        internal (World World, SelectionFilterMask Mask, SafetyOptions Safety, bool Underground)? BrushCollection;
         public SelectionBreakdown Breakdown;
         internal DeletionPlan Plan;
         internal RoadFacilityMode FacilityMode;
@@ -304,7 +306,8 @@ namespace MarqueeDelete
             SafetyOptions safety,
             bool undergroundView = false,
             bool includeCascade = true,
-            IReadOnlyCollection<Entity> excluded = null)
+            IReadOnlyCollection<Entity> excluded = null,
+            int previewCandidateLimit = 0)
         {
             var result = new SelectionResult { Shape = shape, Safety = safety };
             if (excluded != null)
@@ -318,7 +321,17 @@ namespace MarqueeDelete
                 }
             }
 
-            if (world == null || !shape.IsUsable() || mask == SelectionFilterMask.None)
+            if (world == null || !shape.IsUsable())
+            {
+                return result;
+            }
+
+            bool livePreview = previewCandidateLimit > 0;
+            if (shape.IsBrush && !livePreview)
+            {
+                result.BrushCollection = (world, mask, safety, undergroundView);
+            }
+            if (mask == SelectionFilterMask.None)
             {
                 return result;
             }
@@ -339,8 +352,25 @@ namespace MarqueeDelete
             bool needMovingTree = (mask & SelectionFilterMask.Moving) != 0;
             bool needNetTree = (mask & SelectionFilterMask.Networks) != 0;
             bool needAreaTree = !undergroundView && (mask & SelectionFilterMask.Areas) != 0;
+            int candidateLimit = livePreview ? previewCandidateLimit : int.MaxValue;
+            Game.Objects.SearchSystem objectSearch = (needStaticTree || needMovingTree)
+                ? world.GetExistingSystemManaged<Game.Objects.SearchSystem>()
+                : null;
+            Game.Net.SearchSystem netSearch = needNetTree ? world.GetExistingSystemManaged<Game.Net.SearchSystem>() : null;
+            Game.Areas.SearchSystem areaSearch = needAreaTree ? world.GetExistingSystemManaged<Game.Areas.SearchSystem>() : null;
+            int remainingTrees = (objectSearch != null && needStaticTree ? 1 : 0)
+                + (objectSearch != null && needMovingTree ? 1 : 0)
+                + (netSearch != null ? 1 : 0)
+                + (areaSearch != null ? 1 : 0);
 
-            TerrainSystem terrainSystem = world.GetExistingSystemManaged<TerrainSystem>();
+            int NextTreeLimit()
+            {
+                if (!livePreview) return candidateLimit;
+                int share = (candidateLimit - result.RawHits) / remainingTrees--;
+                return result.RawHits + System.Math.Max(1, share);
+            }
+
+            TerrainSystem terrainSystem = needMovingTree ? world.GetExistingSystemManaged<TerrainSystem>() : null;
             TerrainHeightData terrainData = default(TerrainHeightData);
             bool hasTerrainData = false;
             if (terrainSystem != null && needMovingTree)
@@ -351,35 +381,34 @@ namespace MarqueeDelete
 
             try
             {
-                Game.Objects.SearchSystem objectSearch = (needStaticTree || needMovingTree)
-                    ? world.GetExistingSystemManaged<Game.Objects.SearchSystem>()
-                    : null;
-
                 if (objectSearch != null && needStaticTree)
                 {
                     NativeQuadTree<Entity, QuadTreeBoundsXZ> tree = objectSearch.GetStaticSearchTree(true, out JobHandle deps);
                     deps.Complete();
                     EntityTreeIterator iterator = new EntityTreeIterator(
                         em, shape, mask, safety, seen, result, isNetTree: false,
-                        undergroundView: undergroundView, hasTerrainData: hasTerrainData, terrainData: terrainData);
+                        undergroundView: undergroundView, hasTerrainData: hasTerrainData, terrainData: terrainData,
+                        candidateLimit: NextTreeLimit());
                     tree.Iterate(ref iterator);
                     objectSearch.AddStaticSearchTreeReader(default(JobHandle));
                 }
 
-                if (objectSearch != null && needMovingTree)
+                if (objectSearch != null && needMovingTree && result.RawHits < candidateLimit)
                 {
                     NativeQuadTree<Entity, QuadTreeBoundsXZ> tree = objectSearch.GetMovingSearchTree(true, out JobHandle deps);
                     deps.Complete();
                     EntityTreeIterator iterator = new EntityTreeIterator(
                         em, shape, mask, safety, seen, result, isNetTree: false,
-                        undergroundView: undergroundView, hasTerrainData: hasTerrainData, terrainData: terrainData);
+                        undergroundView: undergroundView, hasTerrainData: hasTerrainData, terrainData: terrainData,
+                        candidateLimit: NextTreeLimit());
                     tree.Iterate(ref iterator);
                     objectSearch.AddMovingSearchTreeReader(default(JobHandle));
                 }
 
                 // Fallback query captures parked/stopped vehicles (ParkedCar, ParkedTrain, Stopped)
-                // and idle/queued pedestrians not indexed in MovingSearchTree.
-                if (needMovingTree)
+                // and idle/queued pedestrians not indexed in MovingSearchTree. The locked
+                // selection still scans these; a drag never scans moving objects citywide.
+                if (needMovingTree && !livePreview)
                 {
                     EntityQuery query = em.CreateEntityQuery(new EntityQueryDesc
                     {
@@ -470,33 +499,26 @@ namespace MarqueeDelete
                 }
             }
 
-            if (needNetTree)
+            if (netSearch != null && result.RawHits < candidateLimit)
             {
-                Game.Net.SearchSystem netSearch = world.GetExistingSystemManaged<Game.Net.SearchSystem>();
-                if (netSearch != null)
-                {
-                    NativeQuadTree<Entity, QuadTreeBoundsXZ> tree = netSearch.GetNetSearchTree(true, out JobHandle deps);
-                    deps.Complete();
-                    EntityTreeIterator iterator = new EntityTreeIterator(
-                        em, shape, mask, safety, seen, result, isNetTree: true,
-                        undergroundView: undergroundView, hasTerrainData: false, terrainData: default(TerrainHeightData));
-                    tree.Iterate(ref iterator);
-                    netSearch.AddNetSearchTreeReader(default(JobHandle));
-                }
+                NativeQuadTree<Entity, QuadTreeBoundsXZ> tree = netSearch.GetNetSearchTree(true, out JobHandle deps);
+                deps.Complete();
+                EntityTreeIterator iterator = new EntityTreeIterator(
+                    em, shape, mask, safety, seen, result, isNetTree: true,
+                    undergroundView: undergroundView, hasTerrainData: false, terrainData: default(TerrainHeightData),
+                    candidateLimit: NextTreeLimit());
+                tree.Iterate(ref iterator);
+                netSearch.AddNetSearchTreeReader(default(JobHandle));
             }
 
-            if (needAreaTree)
+            if (areaSearch != null && result.RawHits < candidateLimit)
             {
-                Game.Areas.SearchSystem areaSearch = world.GetExistingSystemManaged<Game.Areas.SearchSystem>();
-                if (areaSearch != null)
-                {
-                    NativeQuadTree<AreaSearchItem, QuadTreeBoundsXZ> tree = areaSearch.GetSearchTree(true, out JobHandle deps);
-                    deps.Complete();
-                    AreaTreeIterator iterator = new AreaTreeIterator(
-                        em, shape, mask, safety, seen, result, undergroundView);
-                    tree.Iterate(ref iterator);
-                    areaSearch.AddSearchTreeReader(default(JobHandle));
-                }
+                NativeQuadTree<AreaSearchItem, QuadTreeBoundsXZ> tree = areaSearch.GetSearchTree(true, out JobHandle deps);
+                deps.Complete();
+                AreaTreeIterator iterator = new AreaTreeIterator(
+                    em, shape, mask, safety, seen, result, undergroundView, NextTreeLimit());
+                tree.Iterate(ref iterator);
+                areaSearch.AddSearchTreeReader(default(JobHandle));
             }
 
             if (includeCascade) BuildDeletionPlan(em, result);
@@ -603,6 +625,7 @@ namespace MarqueeDelete
             {
                 Shape = source.Shape,
                 Safety = source.Safety,
+                BrushCollection = source.BrushCollection,
             };
             foreach (Entity ex in excludedSet)
             {
@@ -643,6 +666,8 @@ namespace MarqueeDelete
                 BuildDeletionPlan(em, result);
                 return;
             }
+
+            result.BrushCollection = null;
 
             var nodes = new HashSet<Entity>();
             foreach (Entity node in deferredNodes)
@@ -751,24 +776,108 @@ namespace MarqueeDelete
             return curr;
         }
 
+        private static bool MatchesCurrentGeometry(EntityManager em, Entity entity, in MarqueeShapeXZ shape,
+            in EntityFlagsSnapshot snapshot)
+        {
+            if ((em.HasComponent<Transform>(entity) || em.HasComponent<Curve>(entity) ||
+                 em.HasComponent<Game.Net.Node>(entity)) &&
+                !MatchesEntityGeometry(em, entity, in shape, default(QuadTreeBoundsXZ), in snapshot))
+                return false;
+
+            return !em.HasComponent<Area>(entity) || MatchesAreaGeometry(em, entity, in shape);
+        }
+
+        internal static void AddEarlierBrushPreviewItems(
+            EntityManager em, SelectionResult preview, SelectionResult earlier, int itemLimit)
+        {
+            if (earlier == null) return;
+
+            preview.PreviewLimited |= earlier.PreviewLimited || earlier.Items.Count > itemLimit;
+            var seen = new HashSet<Entity>(preview.Entities);
+            int candidates = System.Math.Min(earlier.Items.Count, itemLimit);
+            for (int i = 0; i < candidates; i++)
+            {
+                SelectedEntityItem item = earlier.Items[i];
+                Entity entity = item.Entity;
+                if (preview.ManuallyExcluded.Contains(entity) || earlier.DeferredNodes?.Contains(entity) == true ||
+                    !em.Exists(entity) || em.HasComponent<Deleted>(entity) || !seen.Add(entity))
+                    continue;
+                if (preview.Items.Count >= itemLimit)
+                {
+                    preview.PreviewLimited = true;
+                    break;
+                }
+
+                preview.Entities.Add(entity);
+                preview.Items.Add(item);
+                preview.Breakdown.Add(item.Category, item.ZoneType, item.ImportantKind);
+            }
+        }
+
+        internal static SelectionResult AppendBrushStroke(
+            World world,
+            EntityManager em,
+            SelectionResult previous,
+            in MarqueeShapeXZ stroke,
+            SelectionFilterMask mask,
+            SafetyOptions safety,
+            bool underground)
+        {
+            MarqueeShapeXZ combined = previous.Shape.AppendBrushSelection(in stroke);
+            if ((mask & SelectionFilterMask.Moving) != 0 ||
+                !stroke.IsUsable() ||
+                !previous.BrushCollection.HasValue ||
+                previous.BrushCollection.Value.World != world ||
+                previous.BrushCollection.Value.Mask != mask ||
+                previous.BrushCollection.Value.Underground != underground ||
+                previous.BrushCollection.Value.Safety.ProtectOutsideConnections != safety.ProtectOutsideConnections ||
+                previous.BrushCollection.Value.Safety.ProtectUniqueBuildings != safety.ProtectUniqueBuildings)
+            {
+                return ReevaluateWithCurrentFilters(world, em, previous, mask, safety, underground, combined);
+            }
+
+            SelectionResult next = Collect(world, em, stroke, mask, safety, underground,
+                includeCascade: false, previous.ManuallyExcluded);
+            next.Shape = combined;
+            var seen = new HashSet<Entity>(next.Entities);
+            foreach (SelectedEntityItem item in previous.Items)
+            {
+                Entity entity = item.Entity;
+                if (next.ManuallyExcluded.Contains(entity) || previous.ManuallyAdded.Contains(entity) || !seen.Add(entity))
+                    continue;
+
+                EntityFlagsSnapshot snapshot = BuildSnapshot(em, entity);
+                if (SelectionClassifier.Evaluate(in snapshot, mask, in safety, underground, out SelectionCategory category) != FilterSkipReason.Accepted ||
+                    !MatchesCurrentGeometry(em, entity, in combined, in snapshot))
+                    continue;
+
+                AddItem(em, next, entity, category, in snapshot);
+            }
+
+            return FinishReevaluation(world, em, previous, next, mask, safety, underground, seen);
+        }
+
         internal static SelectionResult ReevaluateWithCurrentFilters(
             World world,
             EntityManager em,
             SelectionResult previous,
             SelectionFilterMask mask,
             SafetyOptions safety,
-            bool underground)
+            bool underground,
+            MarqueeShapeXZ? shapeOverride = null)
         {
             if (previous == null)
             {
                 return new SelectionResult { Safety = safety };
             }
 
-            SelectionResult next = previous.Shape.IsUsable()
-                ? Collect(world, em, previous.Shape, mask, safety, underground, includeCascade: false, previous.ManuallyExcluded)
-                : new SelectionResult { Shape = previous.Shape, Safety = safety };
+            MarqueeShapeXZ shape = shapeOverride ?? previous.Shape;
+            bool usable = shape.IsUsable();
+            SelectionResult next = usable
+                ? Collect(world, em, shape, mask, safety, underground, includeCascade: false, previous.ManuallyExcluded)
+                : new SelectionResult { Shape = shape, Safety = safety };
 
-            if (!previous.Shape.IsUsable())
+            if (!usable)
             {
                 foreach (Entity ex in previous.ManuallyExcluded)
                 {
@@ -776,9 +885,22 @@ namespace MarqueeDelete
                 }
             }
 
+            return FinishReevaluation(world, em, previous, next, mask, safety, underground);
+        }
+
+        private static SelectionResult FinishReevaluation(
+            World world,
+            EntityManager em,
+            SelectionResult previous,
+            SelectionResult next,
+            SelectionFilterMask mask,
+            SafetyOptions safety,
+            bool underground,
+            HashSet<Entity> existing = null)
+        {
             if (previous.ManuallyAdded.Count > 0)
             {
-                var existing = new HashSet<Entity>(next.Entities);
+                existing ??= new HashSet<Entity>(next.Entities);
                 var terrain = default(TerrainHeightData);
                 bool hasTerrain = (mask & SelectionFilterMask.Moving) != 0 && TryGetTerrain(world, out terrain);
                 try
@@ -1867,6 +1989,7 @@ namespace MarqueeDelete
             private readonly bool m_IsNetTree;
             private readonly bool m_UndergroundView;
             private readonly bool m_HasTerrainData;
+            private readonly int m_CandidateLimit;
             private TerrainHeightData m_TerrainData;
 
             public EntityTreeIterator(
@@ -1879,7 +2002,8 @@ namespace MarqueeDelete
                 bool isNetTree,
                 bool undergroundView,
                 bool hasTerrainData,
-                TerrainHeightData terrainData)
+                TerrainHeightData terrainData,
+                int candidateLimit)
             {
                 m_EntityManager = em;
                 m_Shape = shape;
@@ -1891,18 +2015,22 @@ namespace MarqueeDelete
                 m_UndergroundView = undergroundView;
                 m_HasTerrainData = hasTerrainData;
                 m_TerrainData = terrainData;
+                m_CandidateLimit = candidateLimit;
             }
 
             public bool Intersect(QuadTreeBoundsXZ bounds)
             {
-                return m_Shape.IntersectsAabb(
+                return m_Result.RawHits < m_CandidateLimit && m_Shape.IntersectsAabb(
                     bounds.m_Bounds.min.x, bounds.m_Bounds.max.x,
                     bounds.m_Bounds.min.z, bounds.m_Bounds.max.z);
             }
 
             public void Iterate(QuadTreeBoundsXZ bounds, Entity item)
             {
+                if (m_Result.RawHits >= m_CandidateLimit) return;
                 m_Result.RawHits++;
+                if (m_Result.RawHits == m_CandidateLimit && m_CandidateLimit != int.MaxValue)
+                    m_Result.PreviewLimited = true;
 
                 if (!m_Shape.IntersectsAabb(
                     bounds.m_Bounds.min.x, bounds.m_Bounds.max.x,
@@ -1961,6 +2089,7 @@ namespace MarqueeDelete
             private readonly HashSet<Entity> m_Seen;
             private readonly SelectionResult m_Result;
             private readonly bool m_UndergroundView;
+            private readonly int m_CandidateLimit;
 
             public AreaTreeIterator(
                 EntityManager em,
@@ -1969,7 +2098,8 @@ namespace MarqueeDelete
                 SafetyOptions safety,
                 HashSet<Entity> seen,
                 SelectionResult result,
-                bool undergroundView)
+                bool undergroundView,
+                int candidateLimit)
             {
                 m_EntityManager = em;
                 m_Shape = shape;
@@ -1978,18 +2108,22 @@ namespace MarqueeDelete
                 m_Seen = seen;
                 m_Result = result;
                 m_UndergroundView = undergroundView;
+                m_CandidateLimit = candidateLimit;
             }
 
             public bool Intersect(QuadTreeBoundsXZ bounds)
             {
-                return m_Shape.IntersectsAabb(
+                return m_Result.RawHits < m_CandidateLimit && m_Shape.IntersectsAabb(
                     bounds.m_Bounds.min.x, bounds.m_Bounds.max.x,
                     bounds.m_Bounds.min.z, bounds.m_Bounds.max.z);
             }
 
             public void Iterate(QuadTreeBoundsXZ bounds, AreaSearchItem item)
             {
+                if (m_Result.RawHits >= m_CandidateLimit) return;
                 m_Result.RawHits++;
+                if (m_Result.RawHits == m_CandidateLimit && m_CandidateLimit != int.MaxValue)
+                    m_Result.PreviewLimited = true;
                 Entity area = item.m_Area;
                 if (area == Entity.Null || m_Seen.Contains(area))
                 {

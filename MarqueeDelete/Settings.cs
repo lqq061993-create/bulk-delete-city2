@@ -400,6 +400,15 @@ namespace MarqueeDelete
         public int SelectionMode { get; set; }
 
         [SettingsUIHidden]
+        public bool UseGameStyleUi { get; set; }
+
+        [SettingsUIHidden]
+        public int BrushShape { get; set; }
+
+        [SettingsUIHidden]
+        public int BrushSize { get; set; } = BrushSettings.DefaultSize;
+
+        [SettingsUIHidden]
         public string CustomFilterPreset1 { get; set; }
 
         [SettingsUIHidden]
@@ -491,8 +500,11 @@ namespace MarqueeDelete
             CameraAlignedMarquee = true;
             PlaySounds = true;
             EnablePanelGlow = false;
+            UseGameStyleUi = false;
             EnableUndoProgressFx = false;
             SelectionMode = (int)MarqueeSelectionMode.Rectangle;
+            BrushShape = (int)BrushKind.Circle;
+            BrushSize = BrushSettings.DefaultSize;
             OverlayDetail = OverlayDetailLevel.Standard;
             MaxPolygonVertices = 64;
             EnableGlobalUndo = true;

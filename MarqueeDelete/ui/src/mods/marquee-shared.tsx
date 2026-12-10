@@ -275,10 +275,12 @@ export function MarqueeDimensionPill(props: {
 
 export function BorderDimensionLabels(props: {
     underground: boolean;
+    className?: string;
     t: (id: string, fallback: string) => string;
 }): JSX.Element | null {
     const sel = useMarqueeDimensionsState();
-    const { underground, t } = props;
+    const { underground, className, t } = props;
+    const overlayClass = className ? `${styles.edgeLabelsOverlay} ${className}` : styles.edgeLabelsOverlay;
 
     const unitCells = t("MarqueeDelete.UnitCells", "cells");
     const unitSqM = t("MarqueeDelete.UnitSqMeters", "m²");
@@ -298,7 +300,7 @@ export function BorderDimensionLabels(props: {
             return null;
         }
         overlayNode = (
-            <div className={styles.edgeLabelsOverlay}>
+            <div className={overlayClass}>
                 <div
                     className={tagClass}
                     style={{
@@ -319,7 +321,7 @@ export function BorderDimensionLabels(props: {
             return null;
         }
         overlayNode = (
-            <div className={styles.edgeLabelsOverlay}>
+            <div className={overlayClass}>
                 <div
                     className={tagClass}
                     style={{

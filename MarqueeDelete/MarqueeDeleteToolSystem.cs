@@ -61,15 +61,10 @@ namespace MarqueeDelete
         private int m_CachedDraftMetricsRevision = -1;
         private readonly CachedShapeOverlay m_ClosedOverlayCache = new CachedShapeOverlay();
         private readonly CachedShapeOverlay m_DraftOverlayCache = new CachedShapeOverlay();
-        private float m_LastPreviewTime;
-        private float m_PreviewInterval = 0.10f;
-        private MarqueeShapeXZ m_LastPreviewShape;
-        private bool m_PreviewDirty;
         private bool m_HasCursorWorld;
         private float3 m_CursorWorld;
         private Entity m_CursorHitEntity;
 
-        private SelectionResult m_PreviewResult;
         private SelectionResult m_PendingResult;
         private SelectionResult m_QueuedDeletion;
         private SelectionResult m_BatchedDeletion;
@@ -255,6 +250,7 @@ namespace MarqueeDelete
         public bool IsPolygonVertexLimitReached => m_Session.Mode == MarqueeSelectionMode.Polygon &&
                                                    (m_Session.PolygonDraft.Count >= (Mod.Settings != null ? System.Math.Min(128, System.Math.Max(16, Mod.Settings.MaxPolygonVertices)) : MarqueeShapeXZ.MaxPolygonVertices) || m_PolygonVertexCapWarned);
         public bool IsFreehandDrawing => m_Session.FreehandDrawing;
+        internal bool IsBrushDrawing => m_Session.BrushDraft.IsActive;
         public bool IsDrawingOrDraftingShape => m_Dragging ||
                                                 (m_Session.Mode == MarqueeSelectionMode.Polygon && m_Session.PolygonDraft.Count >= 3) ||
                                                 (m_Session.FreehandDrawing && m_Session.FreehandDraft.Count >= 3);
@@ -267,7 +263,7 @@ namespace MarqueeDelete
         public bool IsPointerBusy => m_Session.IsBusy;
         public bool Underground => m_Underground;
         public bool IsBulldozeActive => m_ToolSystem != null && m_BulldozeToolSystem != null && m_ToolSystem.activeTool == m_BulldozeToolSystem;
-        public bool HasPending => !m_Dragging && m_PendingResult != null && m_PendingResult.Count > 0;
+        public bool HasPending => !IsLiveSelectionPreview && m_PendingResult != null && m_PendingResult.Count > 0;
         public bool HasQueuedDeletion => m_QueuedDeletion != null || m_BatchedDeletion != null || RoadFacilitiesBusy;
         public int InterruptedDeletionCount => m_InterruptedDeletion == null
             ? 0 : m_InterruptedDeletion.Items.Count + m_InterruptedDeletion.Nodes.Count;
@@ -283,7 +279,7 @@ namespace MarqueeDelete
         public int InterruptedDeletionLargestUnit => m_InterruptedDeletion == null ? 0 : m_InterruptedDeletion.LargestUnit;
         public bool IsReviewingInterruptedDeletion => m_InterruptedReview != null && m_InterruptedReview == m_PendingResult;
         private bool CanConfirmCurrentSelection => m_InterruptedDeletion == null || IsReviewingInterruptedDeletion;
-        public SelectionResult CurrentResult => m_Dragging ? m_PreviewResult : m_PendingResult;
+        public SelectionResult CurrentResult => IsLiveSelectionPreview ? m_PreviewResult : m_PendingResult;
         public float2 WidthLabelViewportPos => m_WidthLabelViewportPos;
         public float2 DepthLabelViewportPos => m_DepthLabelViewportPos;
 
@@ -381,9 +377,8 @@ namespace MarqueeDelete
             {
                 m_Session.OnPermissionOrModalInterruption(abortPolygonDraft: false);
                 m_PressHitEntity = Entity.Null;
-                m_PreviewResult = null;
                 m_PolygonSnapActive = false;
-                SyncHighlights(m_PendingResult);
+                if (!IsLiveSelectionPreview) ResetInteractionVisuals();
             }
         }
 
@@ -410,13 +405,7 @@ namespace MarqueeDelete
             bool modeChanged = m_Session.SetMode(clean);
             if (hadActiveDraft)
             {
-                m_PressHitEntity = Entity.Null;
-                m_PreviewResult = null;
-                m_PreviewDirty = false;
-                m_PreviewInterval = 0.10f;
-                m_LastPreviewShape = default(MarqueeShapeXZ);
-                m_PolygonSnapActive = false;
-                SyncHighlights(m_PendingResult);
+                ResetInteractionVisuals();
             }
 
             if (modeChanged || hadActiveDraft)
@@ -493,12 +482,7 @@ namespace MarqueeDelete
                     return BuildRectShape(m_DragStartWorld, m_DragEndWorld);
                 }
 
-                if (m_PendingResult != null)
-                {
-                    return m_PendingResult.Shape;
-                }
-
-                return GetLiveDraftMetricsShape();
+                return IsLiveSelectionPreview ? GetLiveDraftMetricsShape() : m_PendingResult?.Shape ?? default;
             }
         }
 
@@ -919,9 +903,9 @@ namespace MarqueeDelete
         {
             m_FacilityBatch = null;
             PauseDeletion("stopped");
-            m_PreviewResult = null;
+            ResetLiveSelectionPreview();
+            m_ReevaluatePendingAfterDraft = false;
             m_QueuedDeletion = null;
-            m_PreviewInterval = 0.10f;
             m_LastClosedShapeInvalid = false;
             m_PolygonVertexCapWarned = false;
             m_CachedImpactReport = string.Empty;
@@ -989,12 +973,18 @@ namespace MarqueeDelete
             {
                 SelectionNotice = string.Empty;
             }
-            SyncHighlights(hasVisible ? m_PendingResult : null);
+            SyncHighlights(CurrentResult);
         }
 
         public void ReevaluatePending()
         {
             if (Mod.Settings == null || IsEditingRoadFacilities) return;
+            if (IsLiveSelectionPreview)
+            {
+                m_PreviewDirty = true;
+                m_ReevaluatePendingAfterDraft = m_PendingResult != null;
+                return;
+            }
             if (m_BatchedDeletion != null)
             {
                 PauseDeletion("stopped");
@@ -1024,34 +1014,16 @@ namespace MarqueeDelete
                     Mod.Settings.BuildSafetyOptions(),
                     m_Underground);
                 bool keepModal = wasModalOpen && result.Count > 0 && !result.AffectsProtectedObject && result.Breakdown.ImportantBuildings > 0;
-                if (m_Dragging)
-                {
-                    SetPendingResultAndBumpRevision(result.HasRetainedEdits ? result : null);
-                    bool hasVisible = m_PendingResult != null && m_PendingResult.Count > 0;
-                    m_ImportantListRaw = hasVisible ? BuildImportantListRaw(m_PendingResult) : string.Empty;
-                    m_ImportantModalOpen = keepModal;
-                    SelectionNotice = (hasVisible && result.AffectsProtectedObject)
-                        ? "protected"
-                        : (m_PendingResult != null && !hasVisible
-                            ? MarqueePointerLogic.ComputeHiddenRetainedNotice(
-                                m_PendingResult.Count,
-                                m_PendingResult.Shape.IsUsable(),
-                                m_PendingResult.ManuallyAdded.Count)
-                            : string.Empty);
-                }
-                else
-                {
-                    SetPending(result, changed: false, openImportantModal: keepModal, retainIfEmpty: true);
-                }
+                SetPending(result, changed: false, openImportantModal: keepModal, retainIfEmpty: true);
             }
-            if (m_Dragging) m_PreviewDirty = true;
         }
 
-        private SelectionResult Collect(MarqueeShapeXZ shape, bool includeCascade, IReadOnlyCollection<Entity> excluded = null) =>
+        private SelectionResult Collect(MarqueeShapeXZ shape, bool includeCascade, IReadOnlyCollection<Entity> excluded = null,
+            int previewCandidateLimit = 0) =>
             IsEditingRoadFacilities
                 ? RoadFacilities.Collect(World, EntityManager, in shape, FacilityMode)
                 : SelectionCollector.Collect(World, EntityManager, shape, Mod.Settings.BuildFilterMask(),
-                    Mod.Settings.BuildSafetyOptions(), m_Underground, includeCascade, excluded);
+                    Mod.Settings.BuildSafetyOptions(), m_Underground, includeCascade, excluded, previewCandidateLimit);
 
         private string BuildImportantListRaw(SelectionResult res)
         {
@@ -1097,7 +1069,7 @@ namespace MarqueeDelete
                 isMouseButtonBusy: IsMouseButtonBusy,
                 importantModalOpen: m_ImportantModalOpen,
                 colorModalOpen: ColorModalOpen,
-                hasActiveDraft: m_Session.HasPolygonDraft || m_Session.FreehandDrawing,
+                hasActiveDraft: m_Session.HasPolygonDraft || m_Session.FreehandDrawing || IsBrushDrawing,
                 hasQueuedDeletion: HasQueuedDeletion,
                 historyCount: m_SelectionHistory.Count);
         }
@@ -1352,6 +1324,8 @@ namespace MarqueeDelete
                 RightPressedThisFrame = cancelAction.WasPressedThisFrame(),
                 LeftPressedThisFrame = leftPressedThisFrame,
                 LeftStillPressed = applyAction.IsPressed() && !applyAction.WasReleasedThisFrame(),
+                BrushShape = Mod.Settings?.BrushShape ?? 0,
+                BrushSize = Mod.Settings?.BrushSize ?? BrushSettings.DefaultSize,
                 HasCursorWorld = m_HasCursorWorld,
                 CursorWorldXZ = new CoordXZ(m_CursorWorld.x, m_CursorWorld.z),
                 CursorWorldY = m_CursorWorld.y,
@@ -1438,7 +1412,8 @@ namespace MarqueeDelete
                 case ToolStepOutcome.CompletePolygonShape:
                     m_PolygonSnapActive = false;
                     m_PolygonVertexCapWarned = false;
-                    FinalizeCompletedShape(step.ClosedShape);
+                    FinalizeCompletedShape(step.ClosedShape,
+                        allowAutoDelete: !stepInput.ConfirmActionPressed && !stepInput.EnterKeyPressed);
                     break;
                 case ToolStepOutcome.FreehandStrokeStarted:
                     m_LastClosedShapeInvalid = false;
@@ -1448,6 +1423,12 @@ namespace MarqueeDelete
                     break;
                 case ToolStepOutcome.CompleteFreehandShape:
                     FinalizeCompletedShape(step.ClosedShape);
+                    break;
+                case ToolStepOutcome.BrushStrokeStarted:
+                    m_LastClosedShapeInvalid = false;
+                    break;
+                case ToolStepOutcome.CompleteBrushStroke:
+                    CompleteBrushStroke(in step.ClosedShape);
                     break;
                 case ToolStepOutcome.RectanglePressStarted:
                     m_PressHitEntity = m_CursorHitEntity;
@@ -1459,18 +1440,9 @@ namespace MarqueeDelete
                 case ToolStepOutcome.RectanglePromotedToDrag:
                     m_LastClosedShapeInvalid = false;
                     m_PressHitEntity = Entity.Null;
-                    m_PreviewDirty = true;
-                    m_PreviewInterval = 0.10f;
-                    m_LastPreviewTime = UnityEngine.Time.realtimeSinceStartup;
-                    SyncHighlights(null);
                     break;
                 case ToolStepOutcome.RectangleContinueDrag:
-                    {
-                        float now = UnityEngine.Time.realtimeSinceStartup;
-                        if (now - m_LastPreviewTime >= m_PreviewInterval)
-                            UpdateDragPreview(now);
-                        break;
-                    }
+                    break;
                 case ToolStepOutcome.RectangleCompleteDrag:
                     m_PressHitEntity = Entity.Null;
                     CompleteDrag();
@@ -1490,6 +1462,8 @@ namespace MarqueeDelete
                     break;
             }
 
+            UpdateLiveSelectionPreview(UnityEngine.Time.realtimeSinceStartup,
+                allowInput && !ColorModalOpen && !m_ImportantModalOpen);
             RenderOverlays();
             return inputDeps;
         }
@@ -1499,10 +1473,8 @@ namespace MarqueeDelete
             m_PressHitEntity = Entity.Null;
             m_PolygonSnapActive = false;
             m_PolygonVertexCapWarned = false;
-            m_PreviewResult = null;
-            m_PreviewDirty = false;
-            m_PreviewInterval = 0.10f;
-            m_LastPreviewShape = default(MarqueeShapeXZ);
+            ResetLiveSelectionPreview();
+            RestorePendingAfterPreview();
             if (!HasPending && m_PendingResult != null && m_PendingResult.HasRetainedEdits)
             {
                 SelectionNotice = MarqueePointerLogic.ComputeHiddenRetainedNotice(
@@ -1510,7 +1482,6 @@ namespace MarqueeDelete
                     m_PendingResult.Shape.IsUsable(),
                     m_PendingResult.ManuallyAdded.Count);
             }
-            SyncHighlights(m_PendingResult);
         }
 
         private void CancelDrag()
@@ -1522,7 +1493,7 @@ namespace MarqueeDelete
         private void UpdateLabelViewportPositions()
         {
             MarqueeShapeXZ shape = ActiveShape;
-            if (!shape.IsUsable())
+            if (shape.IsBrush || !shape.IsUsable())
             {
                 return;
             }
@@ -1595,47 +1566,6 @@ namespace MarqueeDelete
             }
         }
 
-        private void UpdateDragPreview(float now)
-        {
-            MarqueeShapeXZ shape = BuildRectShape(m_DragStartWorld, m_DragEndWorld);
-            if (!shape.IsUsable())
-            {
-                if (m_PreviewResult != null)
-                {
-                    m_PreviewResult = null;
-                    m_ResultRevision++;
-                    SyncHighlights(null);
-                }
-                m_PreviewDirty = true;
-                return;
-            }
-            if (!m_PreviewDirty && !shape.HasMovedFrom(in m_LastPreviewShape, 0.5f)) return;
-
-            m_PreviewDirty = false;
-            m_LastPreviewShape = shape;
-            m_LastPreviewTime = now;
-            float started = UnityEngine.Time.realtimeSinceStartup;
-            m_PreviewResult = Collect(shape, includeCascade: false);
-            m_ResultRevision++;
-            m_ShapeRevision++;
-            float elapsed = UnityEngine.Time.realtimeSinceStartup - started;
-            int rawHits = m_PreviewResult.RawHits;
-            if (elapsed > 0.025f || rawHits > 6000)
-            {
-                m_PreviewInterval = math.clamp(math.max(elapsed * 5f, 0.30f), 0.25f, 0.50f);
-            }
-            else if (elapsed > 0.010f || rawHits > 2500)
-            {
-                m_PreviewInterval = 0.20f;
-            }
-            else
-            {
-                m_PreviewInterval = 0.12f;
-            }
-
-            SyncHighlights(m_PreviewResult);
-        }
-
         private bool TryProjectPolygonStartScreen(out float2 startScreen)
         {
             startScreen = float2.zero;
@@ -1689,19 +1619,23 @@ namespace MarqueeDelete
         private void CompleteDrag()
         {
             m_Dragging = false;
-            m_PreviewResult = null;
-            m_PreviewInterval = 0.10f;
             MarqueeShapeXZ shape = BuildRectShape(m_DragStartWorld, m_DragEndWorld);
             FinalizeCompletedShape(shape);
         }
 
-        private void FinalizeCompletedShape(MarqueeShapeXZ shape)
+        private void FinalizeCompletedShape(MarqueeShapeXZ shape, bool allowAutoDelete = true)
         {
-            InitializePendingFromShape(shape, allowAutoDelete: true);
+            InitializePendingFromShape(shape, allowAutoDelete);
         }
 
-        private bool InitializePendingFromShape(MarqueeShapeXZ shape, bool allowAutoDelete)
+        private void CompleteBrushStroke(in MarqueeShapeXZ painted)
         {
+            InitializePendingFromShape(painted, allowAutoDelete: false, previousBrush: AppendableBrushSelection);
+        }
+
+        private bool InitializePendingFromShape(MarqueeShapeXZ shape, bool allowAutoDelete, SelectionResult previousBrush = null)
+        {
+            ResetLiveSelectionPreview();
             if (Mod.Settings == null)
             {
                 return false;
@@ -1711,6 +1645,7 @@ namespace MarqueeDelete
             {
                 if (shape.IsRectangleFastPath)
                 {
+                    m_ReevaluatePendingAfterDraft = false;
                     SetPending(null);
                     SelectionNotice = "rectangle_too_small";
                 }
@@ -1718,28 +1653,40 @@ namespace MarqueeDelete
                 {
                     m_LastClosedShapeInvalid = true;
                     m_InvalidShapeMode = shape.Mode;
-                    SyncHighlights(m_PendingResult);
+                    RestorePendingAfterPreview();
                 }
                 PlayUiSound(selectEntity: false);
                 return false;
             }
 
+            m_ReevaluatePendingAfterDraft = false;
             m_LastClosedShapeInvalid = false;
-            SelectionResult finalResult = Collect(shape, includeCascade: true);
+            SelectionResult finalResult;
+            if (previousBrush != null && !IsEditingRoadFacilities)
+            {
+                finalResult = SelectionCollector.AppendBrushStroke(World, EntityManager, previousBrush, in shape,
+                    Mod.Settings.BuildFilterMask(), Mod.Settings.BuildSafetyOptions(), m_Underground);
+            }
+            else
+            {
+                if (previousBrush != null) shape = previousBrush.Shape.AppendBrushSelection(in shape);
+                finalResult = Collect(shape, includeCascade: true);
+            }
             if (finalResult.FacilityTargets != null)
             {
-                SetPending(finalResult);
+                SetPending(finalResult, retainIfEmpty: shape.IsBrush);
                 if (HasPending) PlayUiSound(selectEntity: true);
                 return true;
             }
 
+            allowAutoDelete = allowAutoDelete && !shape.IsBrush;
             if (SelectionRestoreExecutionPolicy.ShouldExecuteAutoDelete(
                     allowAutoDelete,
                     finalResult.EffectiveCount,
                     finalResult.Breakdown.ImportantBuildings,
                     Mod.Settings.ConfirmBeforeDelete,
                     Mod.Settings.LargeSelectionThreshold) &&
-                m_InterruptedDeletion == null && !finalResult.AffectsProtectedObject)
+                m_InterruptedDeletion == null && !finalResult.AffectsProtectedObject && !HasActiveUndo)
             {
                 // A refused write must not swallow the selection that was just drawn: keep it pending
                 // and say why nothing was submitted instead of clearing it before the gate answers.
@@ -1756,7 +1703,7 @@ namespace MarqueeDelete
                 return true;
             }
 
-            bool openImportantModalImmediately = m_InterruptedDeletion == null && !Mod.Settings.ConfirmBeforeDelete &&
+            bool openImportantModalImmediately = allowAutoDelete && m_InterruptedDeletion == null && !Mod.Settings.ConfirmBeforeDelete &&
                                                  !finalResult.AffectsProtectedObject &&
                                                  finalResult.Breakdown.ImportantBuildings > 0;
             SetPending(finalResult, openImportantModal: openImportantModalImmediately, retainIfEmpty: true);
@@ -4707,10 +4654,18 @@ namespace MarqueeDelete
                 return;
             }
 
-            bool drawBox = m_Dragging || (m_PendingResult != null && m_PendingResult.Shape.IsUsable());
             bool drawPolyDraft = m_Session.Mode == MarqueeSelectionMode.Polygon && m_Session.HasPolygonDraft;
             bool drawFreehandDraft = m_Session.FreehandDrawing && m_Session.FreehandDraft.HasDraft;
-            if (!drawBox && !drawPolyDraft && !drawFreehandDraft && !m_HasCursorWorld && !HasPending)
+            bool paintingBrush = m_Session.BrushDraft.IsActive;
+            bool hasLiveDraft = m_Dragging || drawPolyDraft || drawFreehandDraft || paintingBrush;
+            BrushSelection retainedBrush = m_PendingResult?.Shape.Brush;
+            // A brush append combines its coverage with the retained stroke. Other drafts replace the old shape.
+            bool showRetainedBrush = retainedBrush != null && (!hasLiveDraft || (paintingBrush && !IsReviewingInterruptedDeletion));
+            bool drawBox = m_Dragging || (!hasLiveDraft && m_PendingResult != null &&
+                !m_PendingResult.Shape.IsBrush && m_PendingResult.Shape.IsUsable());
+            bool drawBrush = m_Session.Mode == MarqueeSelectionMode.Brush || showRetainedBrush;
+            if (!drawBrush && retainedBrush == null) m_BrushArea.Clear();
+            if (!drawBox && !drawBrush && !drawPolyDraft && !drawFreehandDraft && !m_HasCursorWorld && !HasPending)
             {
                 return;
             }
@@ -4736,12 +4691,13 @@ namespace MarqueeDelete
             try
             {
                 ResolvedOverlayColors colors = GetResolvedColors();
-                float time = UnityEngine.Time.realtimeSinceStartup;
+                double time = UnityEngine.Time.realtimeSinceStartupAsDouble;
                 bool terrainDirtyHint = ComputeTerrainDirtyHint();
-                float pulse = 0.5f + 0.5f * math.sin(time * 6f);
                 float borderOutlineWidth = colors.OutlineAlpha <= 0.001f ? 0f : 0.2f;
                 UnityEngine.Color baseBorderRgb = m_Underground ? colors.MarqueeUndergroundBorder : colors.MarqueeGroundBorder;
-                UnityEngine.Color baseFillRgb = m_Underground ? colors.MarqueeUndergroundFill : colors.MarqueeGroundFill;
+                Rgb24 fillTint = m_Underground ? colors.MarqueeUndergroundFill : colors.MarqueeGroundFill;
+                var fill = ColorLibrary.SampleMarqueeFill(time, fillTint, colors.MarqueeFillAlpha);
+                UnityEngine.Color fillColor = new UnityEngine.Color(fill.Red, fill.Green, fill.Blue, fill.Alpha);
 
                 if (drawBox)
                 {
@@ -4773,27 +4729,11 @@ namespace MarqueeDelete
                             float3 c2 = SampleCorner(ref heightData, hasHeightData, shape.P2, fallbackY);
                             float3 c3 = SampleCorner(ref heightData, hasHeightData, shape.P3, fallbackY);
 
-                            // Soft Semi-Transparent Fill (dial back red wash when building zone overlays are shown)
-                            float3 leftMid = (c0 + c3) * 0.5f;
-                            float3 rightMid = (c1 + c2) * 0.5f;
-                            bool hasZoneBuildings = !m_Underground && CurrentResult != null && CurrentResult.Breakdown.Buildings > 0;
-                            float fillScale = m_Underground
-                                ? (m_Dragging ? 1.11f : 1.55f)
-                                : (hasZoneBuildings
-                                    ? (m_Dragging ? 0.28f : 0.45f)
-                                    : (m_Dragging ? 0.67f : 1.0f));
-                            float boxFillAlpha = math.clamp(colors.MarqueeFillAlpha * fillScale, 0f, 0.85f);
-                            UnityEngine.Color boxFillTint = new UnityEngine.Color(baseFillRgb.r, baseFillRgb.g, baseFillRgb.b, boxFillAlpha);
-                            if (shape.Depth > 0.25f && shape.Width > 0.25f && boxFillAlpha > 0.001f)
+                            if (shape.Depth > 0.25f && shape.Width > 0.25f && fillColor.a > 0.001f)
                             {
-                                buffer.DrawLine(
-                                    boxFillTint,
-                                    boxFillTint,
-                                    0f,
-                                    OverlayRenderSystem.StyleFlags.Projected,
-                                    new Line3.Segment(leftMid, rightMid),
-                                    shape.Depth,
-                                    new float2(0f, 0f));
+                                float3 leftMid = (c0 + c3) * 0.5f;
+                                float3 rightMid = (c1 + c2) * 0.5f;
+                                DrawProjectedEdge(ref buffer, fillColor, fillColor, shape.Depth, leftMid, rightMid, 0f);
                             }
 
                             // 8m Cell Grid Lines inside the box (derived from border color)
@@ -4848,13 +4788,11 @@ namespace MarqueeDelete
                                 time,
                                 fallbackY);
 
-                            float fillAlpha = ComputeShapeFillAlpha(m_Dragging, in colors);
-                            UnityEngine.Color fillTint = new UnityEngine.Color(baseFillRgb.r, baseFillRgb.g, baseFillRgb.b, fillAlpha);
                             UnityEngine.Color gridRgb = UnityEngine.Color.Lerp(baseBorderRgb, UnityEngine.Color.white, 0.28f);
                             UnityEngine.Color gridColor = new UnityEngine.Color(gridRgb.r, gridRgb.g, gridRgb.b, 0.18f);
                             float gridLineWidth = math.clamp(lineWidth * 0.26f, 0.12f, 0.32f);
 
-                            DrawCachedShapeFillAndGrid(ref buffer, m_ClosedOverlayCache, fillTint, gridColor, gridLineWidth);
+                            DrawCachedShapeFillAndGrid(ref buffer, m_ClosedOverlayCache, fillColor, gridColor, gridLineWidth);
                             DrawCachedOutlineSegments(ref buffer, m_ClosedOverlayCache, outlineColor, glowColor, borderColor, lineWidth, borderOutlineWidth);
 
                             int vCount = m_ClosedOverlayCache.VertexPositions3D.Count;
@@ -4886,9 +4824,8 @@ namespace MarqueeDelete
                         time,
                         in colors,
                         baseBorderRgb,
-                        baseFillRgb,
-                        borderOutlineWidth,
-                        pulse);
+                        fillColor,
+                        borderOutlineWidth);
                 }
                 else if (drawFreehandDraft)
                 {
@@ -4900,10 +4837,10 @@ namespace MarqueeDelete
                         time,
                         in colors,
                         baseBorderRgb,
-                        baseFillRgb,
+                        fillColor,
                         borderOutlineWidth);
                 }
-                else if (!drawBox && m_HasCursorWorld)
+                else if (!drawBox && !drawBrush && m_HasCursorWorld)
                 {
                     float y = SampleHeight(ref heightData, hasHeightData, m_CursorWorld) + 0.1f;
                     float3 p = new float3(m_CursorWorld.x, y, m_CursorWorld.z);
@@ -4919,7 +4856,15 @@ namespace MarqueeDelete
                         3.2f);
                 }
 
-                DrawBuildingOverlays(ref buffer, CurrentResult, pulse, in colors);
+                if (drawBrush)
+                {
+                    DrawBrushOverlays(ref buffer, ref heightData, hasHeightData, terrainDirtyHint, time,
+                        showRetainedBrush ? retainedBrush : null, fillColor, baseBorderRgb, drawBox || showRetainedBrush);
+                }
+
+                double warningPhase = (time % ColorLibrary.OverlayColorCycleSeconds) / ColorLibrary.OverlayColorCycleSeconds;
+                float warningPulse = (float)(0.5 - 0.5 * Math.Cos(warningPhase * (2.0 * Math.PI)));
+                DrawBuildingOverlays(ref buffer, CurrentResult, warningPulse, in colors);
                 DrawAssetOverlays(ref buffer, in colors);
                 DrawRoadFacilityMarkers(ref buffer, CurrentResult, in colors);
             }
@@ -5043,17 +4988,6 @@ namespace MarqueeDelete
             return math.all(math.isfinite(v));
         }
 
-        private float ComputeShapeFillAlpha(bool isDraftPreview, in ResolvedOverlayColors colors)
-        {
-            bool hasZoneBuildings = !m_Underground && CurrentResult != null && CurrentResult.Breakdown.Buildings > 0;
-            float fillScale = m_Underground
-                ? (isDraftPreview ? 1.11f : 1.55f)
-                : (hasZoneBuildings
-                    ? (isDraftPreview ? 0.28f : 0.45f)
-                    : (isDraftPreview ? 0.67f : 1.0f));
-            return math.clamp(colors.MarqueeFillAlpha * fillScale, 0f, 0.85f);
-        }
-
         private void DrawLivePolygonDraft(
             ref OverlayRenderSystem.Buffer buffer,
             ref TerrainHeightData heightData,
@@ -5062,9 +4996,8 @@ namespace MarqueeDelete
             double timeSeconds,
             in ResolvedOverlayColors colors,
             UnityEngine.Color baseBorderRgb,
-            UnityEngine.Color baseFillRgb,
-            float borderOutlineWidth,
-            float pulse)
+            UnityEngine.Color fillColor,
+            float borderOutlineWidth)
         {
             var draft = m_Session.PolygonDraft;
             int count = draft.Count;
@@ -5094,12 +5027,10 @@ namespace MarqueeDelete
 
             if (count >= 3)
             {
-                float fillAlpha = ComputeShapeFillAlpha(isDraftPreview: true, in colors);
-                UnityEngine.Color fillTint = new UnityEngine.Color(baseFillRgb.r, baseFillRgb.g, baseFillRgb.b, fillAlpha);
                 UnityEngine.Color gridRgb = UnityEngine.Color.Lerp(baseBorderRgb, UnityEngine.Color.white, 0.28f);
-                UnityEngine.Color gridColor = new UnityEngine.Color(gridRgb.r, gridRgb.g, gridRgb.b, 0.16f);
+                UnityEngine.Color gridColor = new UnityEngine.Color(gridRgb.r, gridRgb.g, gridRgb.b, 0.18f);
                 float gridLineWidth = math.clamp(lineWidth * 0.26f, 0.12f, 0.32f);
-                DrawCachedShapeFillAndGrid(ref buffer, m_DraftOverlayCache, fillTint, gridColor, gridLineWidth);
+                DrawCachedShapeFillAndGrid(ref buffer, m_DraftOverlayCache, fillColor, gridColor, gridLineWidth);
             }
 
             DrawCachedOutlineSegments(ref buffer, m_DraftOverlayCache, outlineColor, glowColor, borderColor, lineWidth, borderOutlineWidth);
@@ -5149,7 +5080,7 @@ namespace MarqueeDelete
                 {
                     UnityEngine.Color snapRingOutline = UnityEngine.Color.Lerp(borderColor, UnityEngine.Color.white, 0.60f);
                     UnityEngine.Color snapRingFill = new UnityEngine.Color(snapRingOutline.r, snapRingOutline.g, snapRingOutline.b, 0.20f);
-                    float snapRingDiameter = cornerDiameter * (2.35f + 0.30f * pulse);
+                    float snapRingDiameter = cornerDiameter * 2.5f;
                     float snapRingWidth = math.max(0.30f, lineWidth * 0.45f);
                     buffer.DrawCircle(
                         snapRingOutline,
@@ -5171,7 +5102,7 @@ namespace MarqueeDelete
             double timeSeconds,
             in ResolvedOverlayColors colors,
             UnityEngine.Color baseBorderRgb,
-            UnityEngine.Color baseFillRgb,
+            UnityEngine.Color fillColor,
             float borderOutlineWidth)
         {
             var draft = m_Session.FreehandDraft;
@@ -5203,12 +5134,10 @@ namespace MarqueeDelete
 
             if (count >= 3)
             {
-                float fillAlpha = ComputeShapeFillAlpha(isDraftPreview: true, in colors);
-                UnityEngine.Color fillTint = new UnityEngine.Color(baseFillRgb.r, baseFillRgb.g, baseFillRgb.b, fillAlpha);
                 UnityEngine.Color gridRgb = UnityEngine.Color.Lerp(baseBorderRgb, UnityEngine.Color.white, 0.28f);
-                UnityEngine.Color gridColor = new UnityEngine.Color(gridRgb.r, gridRgb.g, gridRgb.b, 0.16f);
+                UnityEngine.Color gridColor = new UnityEngine.Color(gridRgb.r, gridRgb.g, gridRgb.b, 0.18f);
                 float gridLineWidth = math.clamp(lineWidth * 0.26f, 0.12f, 0.32f);
-                DrawCachedShapeFillAndGrid(ref buffer, m_DraftOverlayCache, fillTint, gridColor, gridLineWidth);
+                DrawCachedShapeFillAndGrid(ref buffer, m_DraftOverlayCache, fillColor, gridColor, gridLineWidth);
             }
 
             DrawCachedOutlineSegments(ref buffer, m_DraftOverlayCache, outlineColor, glowColor, borderColor, lineWidth, borderOutlineWidth);

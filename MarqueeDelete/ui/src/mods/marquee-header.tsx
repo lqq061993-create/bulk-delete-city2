@@ -1,8 +1,18 @@
 import React from "react";
+import { useValue } from "cs2/api";
 import { Button, Tooltip } from "cs2/ui";
 import {
+    adjustBrushSize,
+    BRUSH_SELECTION_MODE,
+    brushDrawing$,
+    brushShape$,
+    brushSize$,
     cancelUndo,
+    importantModalOpen$,
+    roadFacilitiesBusy$,
+    setBrushShape,
     setColorModalOpen,
+    setGameStyle,
     setSelectionMode,
     switchFromBulldoze,
     undoLastDelete,
@@ -28,12 +38,85 @@ export interface MarqueeHeaderProps {
     compatCanUndo: boolean;
     colorModalOpen: boolean;
     modeInfoOpen: boolean;
+    gameStyle: boolean;
     activeTab: PanelTabId;
     undo: UndoUiState;
     isZh: boolean;
     onToggleModeInfo: () => void;
     onChangeTab: (tab: PanelTabId) => void;
     t: (id: string, fallback: string) => string;
+}
+
+const brushShapes = [
+    { value: 0, id: "MarqueeDelete.BrushCircle", label: "Circle" },
+    { value: 1, id: "MarqueeDelete.BrushSquare", label: "Square" },
+    { value: 2, id: "MarqueeDelete.BrushStar", label: "Star" },
+];
+
+const interfaceStyles = [
+    { value: false, id: "MarqueeDelete.InterfaceStyleClassic", label: "Classic" },
+    { value: true, id: "MarqueeDelete.InterfaceStyleGame", label: "Game style" },
+];
+
+function BrushControls({ t, colorModalOpen, undoBusy }: Pick<MarqueeHeaderProps, "t" | "colorModalOpen"> & { undoBusy: boolean }): JSX.Element {
+    const shape = useValue(brushShape$);
+    const size = useValue(brushSize$);
+    const drawing = useValue(brushDrawing$);
+    const importantModalOpen = useValue(importantModalOpen$);
+    const facilitiesBusy = useValue(roadFacilitiesBusy$);
+    const disabled = drawing || undoBusy || importantModalOpen || facilitiesBusy || colorModalOpen;
+    const smaller = t("MarqueeDelete.BrushSmaller", "Decrease brush size");
+    const larger = t("MarqueeDelete.BrushLarger", "Increase brush size");
+    const focusKey = vanillaRefs.FOCUS_DISABLED;
+
+    return (
+        <div className={styles.brushControlsRow}>
+            <div className={styles.modeSwitcherGroup} role="group" aria-label={t("MarqueeDelete.BrushShape", "Brush shape")}>
+                {brushShapes.map((item) => (
+                    <Button
+                        key={item.value}
+                        variant="flat"
+                        focusKey={focusKey}
+                        selected={shape === item.value}
+                        disabled={disabled}
+                        className={`${styles.modeSwitcherBtn} ${shape === item.value ? styles.modeSwitcherBtnActive : ""}`}
+                        onSelect={() => setBrushShape(item.value)}
+                    >
+                        {t(item.id, item.label)}
+                    </Button>
+                ))}
+            </div>
+            <div className={styles.modeSwitcherGroup} role="group" aria-label={t("MarqueeDelete.BrushSize", "Brush size")}>
+                <Tooltip tooltip={smaller}>
+                    <Button
+                        variant="flat"
+                        focusKey={focusKey}
+                        disabled={disabled || size <= 8}
+                        className={`${styles.modeSwitcherBtn} ${styles.brushSizeButton}`}
+                        aria-label={smaller}
+                        onSelect={() => adjustBrushSize(-1)}
+                    >
+                        −
+                    </Button>
+                </Tooltip>
+                <span className={styles.brushSizeValue}>
+                    {size} {t("MarqueeDelete.UnitMeters", "m")}
+                </span>
+                <Tooltip tooltip={larger}>
+                    <Button
+                        variant="flat"
+                        focusKey={focusKey}
+                        disabled={disabled || size >= 128}
+                        className={`${styles.modeSwitcherBtn} ${styles.brushSizeButton}`}
+                        aria-label={larger}
+                        onSelect={() => adjustBrushSize(1)}
+                    >
+                        +
+                    </Button>
+                </Tooltip>
+            </div>
+        </div>
+    );
 }
 
 export function MarqueeHeader(props: MarqueeHeaderProps): JSX.Element {
@@ -44,6 +127,7 @@ export function MarqueeHeader(props: MarqueeHeaderProps): JSX.Element {
         compatCanUndo,
         colorModalOpen,
         modeInfoOpen,
+        gameStyle,
         activeTab,
         undo,
         isZh,
@@ -76,6 +160,13 @@ export function MarqueeHeader(props: MarqueeHeaderProps): JSX.Element {
             fallback: "Stroke",
             descId: "MarqueeDelete.DescSelectionModeFreehand",
             descFallback: "Freehand stroke selection: hold left mouse button to draw, release to auto-close.",
+        },
+        {
+            mode: BRUSH_SELECTION_MODE,
+            labelId: "MarqueeDelete.SelectionModeBrush",
+            fallback: "Brush",
+            descId: "MarqueeDelete.DescSelectionModeBrush",
+            descFallback: "Hold the left mouse button to paint and preview targets. Release to lock the stroke, and paint again to add to it.",
         },
     ];
 
@@ -209,31 +300,56 @@ export function MarqueeHeader(props: MarqueeHeaderProps): JSX.Element {
                 </div>
             </div>
 
-            <div className={styles.navTabRow}>
-                <Button
-                    variant="flat"
-                    focusKey={focusDisabledKey}
-                    className={`${styles.navTabBtn} ${activeTab === "targets" ? styles.navTabBtnActive : ""}`}
-                    onSelect={() => onChangeTab("targets")}
-                >
-                    {t("MarqueeDelete.TabTargets", "Targets")}
-                </Button>
-                <Button
-                    variant="flat"
-                    focusKey={focusDisabledKey}
-                    className={`${styles.navTabBtn} ${activeTab === "presets" ? styles.navTabBtnActive : ""}`}
-                    onSelect={() => onChangeTab("presets")}
-                >
-                    {t("MarqueeDelete.PresetLabel", "Presets")}
-                </Button>
-                <Button
-                    variant="flat"
-                    focusKey={focusDisabledKey}
-                    className={`${styles.navTabBtn} ${activeTab === "options" ? styles.navTabBtnActive : ""}`}
-                    onSelect={() => onChangeTab("options")}
-                >
-                    {t("MarqueeDelete.TabOptions", "Options")}
-                </Button>
+            {selectionMode === BRUSH_SELECTION_MODE && (
+                <BrushControls t={t} colorModalOpen={colorModalOpen} undoBusy={undo.busy || undo.inProgress} />
+            )}
+
+            <div className={styles.headerNavRow}>
+                <div className={styles.navTabRow}>
+                    <Button
+                        variant="flat"
+                        focusKey={focusDisabledKey}
+                        className={`${styles.navTabBtn} ${activeTab === "targets" ? styles.navTabBtnActive : ""}`}
+                        onSelect={() => onChangeTab("targets")}
+                    >
+                        {t("MarqueeDelete.TabTargets", "Targets")}
+                    </Button>
+                    <Button
+                        variant="flat"
+                        focusKey={focusDisabledKey}
+                        className={`${styles.navTabBtn} ${activeTab === "presets" ? styles.navTabBtnActive : ""}`}
+                        onSelect={() => onChangeTab("presets")}
+                    >
+                        {t("MarqueeDelete.PresetLabel", "Presets")}
+                    </Button>
+                    <Button
+                        variant="flat"
+                        focusKey={focusDisabledKey}
+                        className={`${styles.navTabBtn} ${activeTab === "options" ? styles.navTabBtnActive : ""}`}
+                        onSelect={() => onChangeTab("options")}
+                    >
+                        {t("MarqueeDelete.TabOptions", "Options")}
+                    </Button>
+                </div>
+
+                <div className={styles.interfaceStylePicker} role="group" aria-label={t("MarqueeDelete.InterfaceStyle", "Interface style")}>
+                    {interfaceStyles.map((item) => {
+                        const selected = gameStyle === item.value;
+                        return (
+                            <Button
+                                key={item.id}
+                                variant="flat"
+                                focusKey={focusDisabledKey}
+                                selected={selected}
+                                aria-pressed={selected}
+                                className={`${styles.interfaceStyleBtn} ${selected ? styles.interfaceStyleBtnActive : ""}`}
+                                onSelect={() => setGameStyle(item.value)}
+                            >
+                                {t(item.id, item.label)}
+                            </Button>
+                        );
+                    })}
+                </div>
             </div>
         </div>
     );

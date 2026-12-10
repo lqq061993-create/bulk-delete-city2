@@ -2275,6 +2275,33 @@ $btn-lg: 34rem;
     border-color: #ffffff;
 }
 
+.brushControlsRow {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    margin-bottom: 4rem;
+}
+
+.brushControlsRow > * {
+    margin-right: 6rem;
+    margin-bottom: 2rem;
+}
+
+.brushSizeButton {
+    min-width: 24rem;
+    padding: 2rem 5rem;
+    font-size: 13rem;
+}
+
+.brushSizeValue {
+    min-width: 40rem;
+    margin: 0 2rem;
+    text-align: center;
+    color: $text-muted;
+    font-size: 11rem;
+}
+
 .polygonDraftRow {
     display: flex;
     flex-direction: row;
@@ -2628,11 +2655,53 @@ $btn-lg: 34rem;
     font-weight: 700;
 }
 
+.headerNavRow {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: flex-end;
+}
+
 .navTabRow {
+    flex: 1 1 188rem;
     display: flex;
     flex-direction: row;
     align-items: stretch;
     margin-top: 2rem;
+}
+
+.interfaceStylePicker {
+    display: flex;
+    flex-shrink: 0;
+    padding: 2rem;
+    margin: 2rem 0 3rem 8rem;
+    background-color: $surface-inset;
+    border-width: 1rem;
+    border-style: solid;
+    border-color: $border-strong;
+    border-radius: $radius-sm;
+}
+
+.interfaceStyleBtn {
+    min-height: 20rem;
+    padding: 1rem 6rem;
+    border-radius: 3rem;
+    color: $text-secondary;
+    background-color: transparent;
+    font-size: 10.5rem;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.interfaceStyleBtn:hover {
+    background-color: rgba(73, 107, 146, 0.5);
+    color: #ffffff;
+}
+
+.interfaceStyleBtnActive,
+.interfaceStyleBtnActive:hover {
+    background-color: #325c7b;
+    color: #ffffff;
 }
 
 .navTabBtn {
@@ -2837,3 +2906,5 @@ $btn-lg: 34rem;
 .undoScopeSectionSpacer {
     height: 1rem;
 }
+
+@import "./game-panel";

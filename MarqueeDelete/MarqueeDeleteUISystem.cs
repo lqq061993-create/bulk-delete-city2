@@ -44,6 +44,8 @@ namespace MarqueeDelete
         private bool m_LastPolygonSnapActive;
         private bool m_LastPolygonVertexLimitReached;
         private bool m_LastFreehandDrawing;
+        private bool m_LastBrushDrawing;
+        private int m_LastLivePreviewStatus;
         private bool m_LastShapeInvalid;
         private bool m_LastPickSimilarArmed;
         private bool m_ColorPaletteDirty;
@@ -79,6 +81,7 @@ namespace MarqueeDelete
         private ValueBinding<bool> m_ActiveBinding;
         private ValueBinding<bool> m_DraggingBinding;
         private ValueBinding<bool> m_PendingBinding;
+        private ValueBinding<int> m_LivePreviewStatusBinding;
         private ValueBinding<int> m_CountBinding;
         private ValueBinding<int> m_CascadeCountBinding;
         private ValueBinding<int> m_ThresholdBinding;
@@ -114,6 +117,7 @@ namespace MarqueeDelete
         private ValueBinding<bool> m_OptConfirmBinding;
         private ValueBinding<bool> m_OptSkipReviewBinding;
         private ValueBinding<bool> m_OptPanelGlowBinding;
+        private ValueBinding<bool> m_GameStyleBinding;
         private ValueBinding<bool> m_OptUndoFxBinding;
         private ValueBinding<bool> m_OptCameraAlignBinding;
         private ValueBinding<bool> m_OptProtectOutsideBinding;
@@ -142,6 +146,9 @@ namespace MarqueeDelete
         private ValueBinding<bool> m_PolygonSnapActiveBinding;
         private ValueBinding<bool> m_PolygonVertexLimitReachedBinding;
         private ValueBinding<bool> m_FreehandDrawingBinding;
+        private ValueBinding<bool> m_BrushDrawingBinding;
+        private ValueBinding<int> m_BrushShapeBinding;
+        private ValueBinding<int> m_BrushSizeBinding;
         private ValueBinding<bool> m_ShapeInvalidBinding;
         private ValueBinding<int> m_CountResidentialBinding;
         private ValueBinding<int> m_CountCommercialBinding;
@@ -241,6 +248,7 @@ namespace MarqueeDelete
             AddBinding(m_ActiveBinding = new ValueBinding<bool>(Group, "active", false));
             AddBinding(m_DraggingBinding = new ValueBinding<bool>(Group, "dragging", false));
             AddBinding(m_PendingBinding = new ValueBinding<bool>(Group, "pending", false));
+            AddBinding(m_LivePreviewStatusBinding = new ValueBinding<int>(Group, "livePreviewStatus", 0));
             AddBinding(m_CountBinding = new ValueBinding<int>(Group, "count", 0));
             AddBinding(m_CascadeCountBinding = new ValueBinding<int>(Group, "cascadeCount", 0));
             AddBinding(m_ThresholdBinding = new ValueBinding<int>(Group, "threshold", 50));
@@ -276,6 +284,7 @@ namespace MarqueeDelete
             AddBinding(m_OptConfirmBinding = new ValueBinding<bool>(Group, "optConfirm", true));
             AddBinding(m_OptSkipReviewBinding = new ValueBinding<bool>(Group, "optSkipReview", false));
             AddBinding(m_OptPanelGlowBinding = new ValueBinding<bool>(Group, "optPanelGlow", false));
+            AddBinding(m_GameStyleBinding = new ValueBinding<bool>(Group, "gameStyle", Mod.Settings?.UseGameStyleUi ?? false));
             AddBinding(m_OptUndoFxBinding = new ValueBinding<bool>(Group, "optUndoFx", false));
             AddBinding(m_OptCameraAlignBinding = new ValueBinding<bool>(Group, "optCameraAlign", true));
             AddBinding(m_OptProtectOutsideBinding = new ValueBinding<bool>(Group, "optProtectOutside", true));
@@ -304,6 +313,9 @@ namespace MarqueeDelete
             AddBinding(m_PolygonSnapActiveBinding = new ValueBinding<bool>(Group, "polygonSnapActive", false));
             AddBinding(m_PolygonVertexLimitReachedBinding = new ValueBinding<bool>(Group, "polygonVertexLimitReached", false));
             AddBinding(m_FreehandDrawingBinding = new ValueBinding<bool>(Group, "freehandDrawing", false));
+            AddBinding(m_BrushDrawingBinding = new ValueBinding<bool>(Group, "brushDrawing", false));
+            AddBinding(m_BrushShapeBinding = new ValueBinding<int>(Group, "brushShape", (int)BrushKind.Circle));
+            AddBinding(m_BrushSizeBinding = new ValueBinding<int>(Group, "brushSize", BrushSettings.DefaultSize));
             AddBinding(m_ShapeInvalidBinding = new ValueBinding<bool>(Group, "shapeInvalid", false));
             AddBinding(m_CountResidentialBinding = new ValueBinding<int>(Group, "countResidential", 0));
             AddBinding(m_CountCommercialBinding = new ValueBinding<int>(Group, "countCommercial", 0));
@@ -374,6 +386,8 @@ namespace MarqueeDelete
             AddBinding(new TriggerBinding(Group, "switchFromBulldoze", OnSwitchFromBulldoze));
             AddBinding(new TriggerBinding(Group, "toggleUnderground", OnToggleUnderground));
             AddBinding(new TriggerBinding<int>(Group, "setSelectionMode", OnSetSelectionMode));
+            AddBinding(new TriggerBinding<int>(Group, "setBrushShape", OnSetBrushShape));
+            AddBinding(new TriggerBinding<int>(Group, "adjustBrushSize", OnAdjustBrushSize));
             AddBinding(new TriggerBinding<int>(Group, "toggleRoadFacilityMode", OnToggleRoadFacilityMode));
             AddBinding(new TriggerBinding(Group, "cycleSelectionMode", OnCycleSelectionMode));
             AddBinding(new TriggerBinding(Group, "confirm", OnConfirm));
@@ -391,6 +405,7 @@ namespace MarqueeDelete
             AddBinding(new TriggerBinding<int>(Group, "clearCustomPreset", OnClearCustomPreset));
             AddBinding(new TriggerBinding(Group, "togglePickSimilar", OnTogglePickSimilar));
             AddBinding(new TriggerBinding<string, bool>(Group, "setOption", OnSetOption));
+            AddBinding(new TriggerBinding<bool>(Group, "setGameStyle", OnSetGameStyle));
             AddBinding(new TriggerBinding(Group, "undo", OnUndo));
             AddBinding(new TriggerBinding(Group, "cancelUndo", OnCancelUndo));
             AddBinding(new TriggerBinding(Group, "stopUndo", OnStopUndo));
@@ -584,6 +599,8 @@ namespace MarqueeDelete
             bool polygonSnapActive = active && m_Tool.IsPolygonSnapActive;
             bool polygonVertexLimitReached = active && m_Tool.IsPolygonVertexLimitReached;
             bool freehandDrawing = active && m_Tool.IsFreehandDrawing;
+            bool brushDrawing = active && m_Tool.IsBrushDrawing;
+            int livePreviewStatus = active ? m_Tool.LivePreviewStatus : 0;
             bool shapeInvalid = active && m_Tool.LastClosedShapeInvalid;
             bool pickSimilarArmed = active && m_Tool.PickSimilarArmed;
             colorModalOpen = canUse && m_Tool != null && m_Tool.ColorModalOpen;
@@ -724,6 +741,8 @@ namespace MarqueeDelete
                 polygonSnapActive != m_LastPolygonSnapActive ||
                 polygonVertexLimitReached != m_LastPolygonVertexLimitReached ||
                 freehandDrawing != m_LastFreehandDrawing ||
+                brushDrawing != m_LastBrushDrawing ||
+                livePreviewStatus != m_LastLivePreviewStatus ||
                 shapeInvalid != m_LastShapeInvalid ||
                 pickSimilarArmed != m_LastPickSimilarArmed ||
                 dragging != m_LastDragging ||
@@ -903,6 +922,43 @@ namespace MarqueeDelete
             m_Tool.CycleSelectionMode();
             m_Dirty = true;
             SyncBindings();
+        }
+
+        private bool CanChangeBrush() =>
+            CanUseTool() && Mod.Settings?.GetSelectionMode() == MarqueeSelectionMode.Brush &&
+            m_Tool != null && !m_Tool.IsMouseButtonBusy && !m_Tool.HasQueuedDeletion && !m_Tool.HasActiveUndo &&
+            !m_Tool.ImportantModalOpen && !m_Tool.ColorModalOpen;
+
+        private void OnSetBrushShape(int value)
+        {
+            if (!CanChangeBrush() || value < (int)BrushKind.Circle || value > (int)BrushKind.Star ||
+                Mod.Settings.BrushShape == value) return;
+
+            Mod.Settings.BrushShape = value;
+            Mod.Settings.ApplyAndSave();
+            SyncBindings();
+        }
+
+        private void OnAdjustBrushSize(int direction)
+        {
+            if (!CanChangeBrush() || (direction != -1 && direction != 1)) return;
+
+            int current = BrushSettings.GetSize(Mod.Settings.BrushSize);
+            int size = System.Math.Min(BrushSettings.MaxSize, System.Math.Max(BrushSettings.MinSize, current + direction * BrushSettings.Step));
+            if (size == current) return;
+            Mod.Settings.BrushSize = size;
+            Mod.Settings.ApplyAndSave();
+            SyncBindings();
+        }
+
+        private void OnSetGameStyle(bool enabled)
+        {
+            Settings settings = Mod.Settings;
+            if (!CanUseTool() || settings == null || settings.UseGameStyleUi == enabled) return;
+
+            settings.UseGameStyleUi = enabled;
+            settings.ApplyAndSave();
+            m_GameStyleBinding.Update(enabled);
         }
 
         private void OnSetAllFilters(bool enableAll)
@@ -1550,6 +1606,8 @@ namespace MarqueeDelete
             bool polygonSnapActive = active && m_Tool.IsPolygonSnapActive;
             bool polygonVertexLimitReached = active && m_Tool.IsPolygonVertexLimitReached;
             bool freehandDrawing = active && m_Tool.IsFreehandDrawing;
+            bool brushDrawing = active && m_Tool.IsBrushDrawing;
+            int livePreviewStatus = active ? m_Tool.LivePreviewStatus : 0;
             bool shapeInvalid = active && m_Tool.LastClosedShapeInvalid;
             m_SelectionModeBinding.Update(selectionMode);
             m_RoadFacilityModeBinding.Update(active ? (int)m_Tool.FacilityMode : 0);
@@ -1558,6 +1616,9 @@ namespace MarqueeDelete
             m_PolygonSnapActiveBinding.Update(polygonSnapActive);
             m_PolygonVertexLimitReachedBinding.Update(polygonVertexLimitReached);
             m_FreehandDrawingBinding.Update(freehandDrawing);
+            m_BrushDrawingBinding.Update(brushDrawing);
+            m_BrushShapeBinding.Update((int)BrushSettings.GetKind(Mod.Settings?.BrushShape ?? 0));
+            m_BrushSizeBinding.Update(BrushSettings.GetSize(Mod.Settings?.BrushSize ?? 0));
             m_ShapeInvalidBinding.Update(shapeInvalid);
 
             Unity.Mathematics.float2 wPos = showShapeSize ? m_Tool.WidthLabelViewportPos : new Unity.Mathematics.float2(0.5f, 0.5f);
@@ -1600,6 +1661,7 @@ namespace MarqueeDelete
             m_ActiveBinding.Update(active);
             m_DraggingBinding.Update(dragging);
             m_PendingBinding.Update(pending);
+            m_LivePreviewStatusBinding.Update(livePreviewStatus);
             m_CountBinding.Update(count);
             m_CascadeCountBinding.Update(cascade);
             m_ThresholdBinding.Update(threshold);
@@ -1651,6 +1713,7 @@ namespace MarqueeDelete
                 m_OptConfirmBinding.Update(Mod.Settings.ConfirmBeforeDelete);
                 m_OptSkipReviewBinding.Update(Mod.Settings.SkipBatchRevalidation);
                 m_OptPanelGlowBinding.Update(Mod.Settings.EnablePanelGlow);
+                m_GameStyleBinding.Update(Mod.Settings.UseGameStyleUi);
                 m_OptUndoFxBinding.Update(Mod.Settings.EnableUndoProgressFx);
                 m_OptCameraAlignBinding.Update(Mod.Settings.CameraAlignedMarquee);
                 m_OptProtectOutsideBinding.Update(Mod.Settings.ProtectOutsideConnections);
@@ -1775,6 +1838,8 @@ namespace MarqueeDelete
             m_LastPolygonSnapActive = polygonSnapActive;
             m_LastPolygonVertexLimitReached = polygonVertexLimitReached;
             m_LastFreehandDrawing = freehandDrawing;
+            m_LastBrushDrawing = brushDrawing;
+            m_LastLivePreviewStatus = livePreviewStatus;
             m_LastShapeInvalid = shapeInvalid;
             m_LastPickSimilarArmed = pickSimilarArmed;
             m_LastUndoUi = undoUi;

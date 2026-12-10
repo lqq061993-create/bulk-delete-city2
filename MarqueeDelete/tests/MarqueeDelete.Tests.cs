@@ -3,7 +3,7 @@ using System.Collections.Generic;
 
 namespace MarqueeDelete.Tests
 {
-    internal static class Program
+    internal static partial class Program
     {
         private static int s_Passed;
         private static int s_Failed;
@@ -82,6 +82,9 @@ namespace MarqueeDelete.Tests
             TestGlobalUndoRoadBuildClassificationAndSplitChain();
             TestPrefabDrivenSubNetAndCarrierCleanupSourceGuards();
             TestOwnedSafeAreaAndMovingEvaluation();
+            TestBrushSelection();
+            TestBrushOverlay();
+            TestSelectionFillColor();
 
             Console.WriteLine($"Unit tests finished: passed={s_Passed}, failed={s_Failed}");
             return s_Failed == 0 ? 0 : 1;
@@ -2377,11 +2380,13 @@ namespace MarqueeDelete.Tests
             AssertEqual(MarqueeSelectionMode.Rectangle, MarqueePointerLogic.SanitizeSelectionMode(0), "Mode.Sanitize0");
             AssertEqual(MarqueeSelectionMode.Polygon, MarqueePointerLogic.SanitizeSelectionMode(1), "Mode.Sanitize1");
             AssertEqual(MarqueeSelectionMode.Freehand, MarqueePointerLogic.SanitizeSelectionMode(2), "Mode.Sanitize2");
+            AssertEqual(MarqueeSelectionMode.Brush, MarqueePointerLogic.SanitizeSelectionMode(3), "Mode.Sanitize3");
             AssertEqual(MarqueeSelectionMode.Rectangle, MarqueePointerLogic.SanitizeSelectionMode(99), "Mode.SanitizeOverflow");
 
             AssertEqual(MarqueeSelectionMode.Polygon, MarqueePointerLogic.CycleSelectionMode(MarqueeSelectionMode.Rectangle), "Mode.CycleRectToPoly");
             AssertEqual(MarqueeSelectionMode.Freehand, MarqueePointerLogic.CycleSelectionMode(MarqueeSelectionMode.Polygon), "Mode.CyclePolyToFreehand");
-            AssertEqual(MarqueeSelectionMode.Rectangle, MarqueePointerLogic.CycleSelectionMode(MarqueeSelectionMode.Freehand), "Mode.CycleFreehandToRect");
+            AssertEqual(MarqueeSelectionMode.Brush, MarqueePointerLogic.CycleSelectionMode(MarqueeSelectionMode.Freehand), "Mode.CycleFreehandToBrush");
+            AssertEqual(MarqueeSelectionMode.Rectangle, MarqueePointerLogic.CycleSelectionMode(MarqueeSelectionMode.Brush), "Mode.CycleBrushToRect");
 
             AssertTrue(MarqueePointerLogic.CanCycleSelectionMode(true, true, false, false, false, false), "Mode.CanCycleIdle");
             AssertTrue(!MarqueePointerLogic.CanCycleSelectionMode(false, true, false, false, false, false), "Mode.BlockCycleNoInput");
@@ -2421,7 +2426,8 @@ namespace MarqueeDelete.Tests
             AssertEqual(0, session.PolygonDraft.Count, "Mode.CycleClearsPolyDraft");
             AssertTrue(!session.IsBusy, "Mode.CycleNotBusy");
 
-            // Switch back to Rectangle -> press/promote -> switch cancels drag
+            // Switch Freehand -> Brush -> Rectangle -> press/promote -> switch cancels drag
+            AssertEqual(MarqueeSelectionMode.Brush, session.CycleMode(), "Mode.CycleToBrush");
             AssertEqual(MarqueeSelectionMode.Rectangle, session.CycleMode(), "Mode.CycleToRect");
             var rPress = MakeStepInput(gate, ++frame, 2.5);
             rPress.LeftPressedThisFrame = true;

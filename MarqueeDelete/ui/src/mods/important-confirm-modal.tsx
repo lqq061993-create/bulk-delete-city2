@@ -12,10 +12,11 @@ import { STAR_ALL_ICON } from "./marquee-shared";
 import styles from "./bulldoze-marquee-section.module.scss";
 
 export function ImportantConfirmModal(props: {
+    className?: string;
     t: (id: string, fallback: string) => string;
 }): JSX.Element {
     const sel = useMarqueeModalState();
-    const { t } = props;
+    const { className, t } = props;
     const focusDisabledKey = vanillaRefs.FOCUS_DISABLED;
 
     React.useEffect(() => {
@@ -74,7 +75,7 @@ export function ImportantConfirmModal(props: {
     }
 
     const modalNode = (
-        <div className={styles.modalBackdrop}>
+        <div className={className ? `${styles.modalBackdrop} ${className}` : styles.modalBackdrop}>
             <div className={styles.modalCard}>
                 <div className={styles.modalHeader}>
                     <div className={styles.modalWarnBadge}>

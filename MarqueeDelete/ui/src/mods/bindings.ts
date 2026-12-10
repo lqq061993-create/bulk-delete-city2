@@ -3,6 +3,7 @@ import { bindValue, trigger, useValue } from "cs2/api";
 import { ColorPaletteData, DEFAULT_COLOR_PALETTE } from "./color-palette";
 
 const GROUP = "marqueedelete";
+export const BRUSH_SELECTION_MODE = 3;
 
 export const canUse$ = bindValue<boolean>(GROUP, "canUse", false);
 export const roadFacilityMode$ = bindValue<number>(GROUP, "roadFacilityMode", 0);
@@ -10,6 +11,7 @@ export const roadFacilitiesBusy$ = bindValue<boolean>(GROUP, "roadFacilitiesBusy
 export const active$ = bindValue<boolean>(GROUP, "active", false);
 export const dragging$ = bindValue<boolean>(GROUP, "dragging", false);
 export const pending$ = bindValue<boolean>(GROUP, "pending", false);
+export const livePreviewStatus$ = bindValue<number>(GROUP, "livePreviewStatus", 0);
 export const count$ = bindValue<number>(GROUP, "count", 0);
 export const cascadeCount$ = bindValue<number>(GROUP, "cascadeCount", 0);
 export const threshold$ = bindValue<number>(GROUP, "threshold", 50);
@@ -26,6 +28,9 @@ export const polygonVertexCount$ = bindValue<number>(GROUP, "polygonVertexCount"
 export const polygonSnapActive$ = bindValue<boolean>(GROUP, "polygonSnapActive", false);
 export const polygonVertexLimitReached$ = bindValue<boolean>(GROUP, "polygonVertexLimitReached", false);
 export const freehandDrawing$ = bindValue<boolean>(GROUP, "freehandDrawing", false);
+export const brushDrawing$ = bindValue<boolean>(GROUP, "brushDrawing", false);
+export const brushShape$ = bindValue<number>(GROUP, "brushShape", 0);
+export const brushSize$ = bindValue<number>(GROUP, "brushSize", 32);
 export const shapeInvalid$ = bindValue<boolean>(GROUP, "shapeInvalid", false);
 export const shapeMode$ = bindValue<number>(GROUP, "shapeMode", 0);
 export const shapeAreaSqMeters$ = bindValue<number>(GROUP, "shapeAreaSqMeters", 0);
@@ -95,6 +100,7 @@ export const polygonVertexLimit$ = bindValue<number>(GROUP, "polygonVertexLimit"
 export const optConfirm$ = bindValue<boolean>(GROUP, "optConfirm", true);
 export const optSkipReview$ = bindValue<boolean>(GROUP, "optSkipReview", false);
 export const optPanelGlow$ = bindValue<boolean>(GROUP, "optPanelGlow", false);
+export const gameStyle$ = bindValue<boolean>(GROUP, "gameStyle", false);
 export const optUndoFx$ = bindValue<boolean>(GROUP, "optUndoFx", false);
 export const optCameraAlign$ = bindValue<boolean>(GROUP, "optCameraAlign", true);
 export const optProtectOutside$ = bindValue<boolean>(GROUP, "optProtectOutside", true);
@@ -156,6 +162,14 @@ export function toggleTool(): void {
 
 export function setSelectionMode(mode: number): void {
     trigger(GROUP, "setSelectionMode", mode);
+}
+
+export function setBrushShape(shape: number): void {
+    trigger(GROUP, "setBrushShape", shape);
+}
+
+export function adjustBrushSize(direction: -1 | 1): void {
+    trigger(GROUP, "adjustBrushSize", direction);
 }
 
 export function toggleRoadFacilityMode(mode: number): void {
@@ -248,6 +262,10 @@ export function exitTool(): void {
 
 export function setOption(key: string, value: boolean): void {
     trigger(GROUP, "setOption", key, value);
+}
+
+export function setGameStyle(enabled: boolean): void {
+    trigger(GROUP, "setGameStyle", enabled);
 }
 
 export function soloFilter(key: string): void {
@@ -489,12 +507,15 @@ export function useMarqueeCardState() {
     return {
         dragging: useValue(dragging$),
         pending: useValue(pending$),
+        livePreviewStatus: useValue(livePreviewStatus$),
         selectionMode: useValue(selectionMode$),
+        shapeMode: useValue(shapeMode$),
         polygonVertexCount: useValue(polygonVertexCount$),
         polygonSnapActive: useValue(polygonSnapActive$),
         polygonVertexLimitReached: useValue(polygonVertexLimitReached$),
         polygonVertexLimit: useValue(polygonVertexLimit$),
         freehandDrawing: useValue(freehandDrawing$),
+        brushDrawing: useValue(brushDrawing$),
         shapeInvalid: useValue(shapeInvalid$),
         shapeSimplified: useValue(shapeSimplified$),
         shapeOriginalVertexCount: useValue(shapeOriginalVertexCount$),

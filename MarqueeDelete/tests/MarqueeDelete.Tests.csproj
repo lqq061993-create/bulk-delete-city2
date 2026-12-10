@@ -9,7 +9,11 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="MarqueeDelete.Tests.cs" />
+    <Compile Include="SelectionTestsBrush.cs" />
     <Compile Include="..\AssetOverlayLogic.cs" Link="AssetOverlayLogic.cs" />
+    <Compile Include="..\BrushGeometry.cs" Link="BrushGeometry.cs" />
+    <Compile Include="..\BrushOverlayGeometry.cs" Link="BrushOverlayGeometry.cs" />
+    <Compile Include="..\BrushSelection.cs" Link="BrushSelection.cs" />
     <Compile Include="..\ColorLibrary.cs" Link="ColorLibrary.cs" />
     <Compile Include="..\GlobalUndoPolicy.cs" Link="GlobalUndoPolicy.cs" />
     <Compile Include="..\SelectionLogic.cs" Link="SelectionLogic.cs" />

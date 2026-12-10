@@ -17,9 +17,9 @@ namespace MarqueeDelete
         private struct ResolvedOverlayColors
         {
             public Color MarqueeGroundBorder;
-            public Color MarqueeGroundFill;
+            public Rgb24 MarqueeGroundFill;
             public Color MarqueeUndergroundBorder;
-            public Color MarqueeUndergroundFill;
+            public Rgb24 MarqueeUndergroundFill;
 
             public Color BuildingResidential;
             public Color BuildingCommercial;
@@ -64,9 +64,9 @@ namespace MarqueeDelete
                 return new ResolvedOverlayColors
                 {
                     MarqueeGroundBorder = ToColor(p.MarqueeGroundBorder, ColorLibrary.DefaultMarqueeGroundBorder, 1f),
-                    MarqueeGroundFill = ToColor(p.MarqueeGroundFill, ColorLibrary.DefaultMarqueeGroundFill, 1f),
+                    MarqueeGroundFill = ColorLibrary.ResolveRgb(p.MarqueeGroundFill, ColorLibrary.DefaultMarqueeGroundFill),
                     MarqueeUndergroundBorder = ToColor(p.MarqueeUndergroundBorder, ColorLibrary.DefaultMarqueeUndergroundBorder, 1f),
-                    MarqueeUndergroundFill = ToColor(p.MarqueeUndergroundFill, ColorLibrary.DefaultMarqueeUndergroundFill, 1f),
+                    MarqueeUndergroundFill = ColorLibrary.ResolveRgb(p.MarqueeUndergroundFill, ColorLibrary.DefaultMarqueeUndergroundFill),
 
                     BuildingResidential = ToColor(p.BuildingResidential, ColorLibrary.DefaultBuildingResidential, 1f),
                     BuildingCommercial = ToColor(p.BuildingCommercial, ColorLibrary.DefaultBuildingCommercial, 1f),

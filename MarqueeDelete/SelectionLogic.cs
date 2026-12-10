@@ -864,6 +864,7 @@ namespace MarqueeDelete
         Rectangle = 0,
         Polygon = 1,
         Freehand = 2,
+        Brush = 3,
     }
 
     /// <summary>
@@ -871,8 +872,9 @@ namespace MarqueeDelete
     ///   - Rectangle (allocation-free O(1) fast path matching MarqueeQuadXZ)
     ///   - Polygon (arbitrary concave or self-intersecting N-gon via Odd-Even ray casting)
     ///   - Freehand (Douglas-Peucker simplified closed stroke with Odd-Even ray casting)
+    ///   - Brush (union of swept brush footprints)
     /// </summary>
-    public struct MarqueeShapeXZ
+    public partial struct MarqueeShapeXZ
     {
         public const float CellSizeMeters = 8f;
         public const float MinPolygonAreaSqMeters = 1.0f;
@@ -899,6 +901,7 @@ namespace MarqueeDelete
         public bool WasVertexLimitApplied;
 
         private CoordXZ[] m_Vertices;
+        internal BrushSelection Brush { get; private set; }
         private bool m_NonFinitePolygon;
 
         public int WidthCells => Width <= 0.01f ? 0 : Math.Max(1, (int)Math.Round(Width / CellSizeMeters));
@@ -1394,6 +1397,11 @@ namespace MarqueeDelete
 
         public bool IsFinite()
         {
+            if (IsBrush)
+            {
+                return Brush != null && IsFiniteCoord(new CoordXZ(Width, Depth));
+            }
+
             if (m_NonFinitePolygon)
             {
                 return false;
@@ -1420,6 +1428,8 @@ namespace MarqueeDelete
                 return false;
             }
 
+            if (IsBrush) return Math.Min(Width, Depth) >= minSpanMeters;
+
             if (IsRectangleFastPath)
             {
                 float minSide = Math.Max(0.25f, minSpanMeters * 0.6f);
@@ -1435,6 +1445,8 @@ namespace MarqueeDelete
 
         internal bool HasMovedFrom(in MarqueeShapeXZ previous, float minMeters)
         {
+            if (IsBrush) return !ReferenceEquals(Brush, previous.Brush);
+
             if (Mode != previous.Mode || VertexCount != previous.VertexCount)
             {
                 return true;
@@ -1466,6 +1478,8 @@ namespace MarqueeDelete
 
         public bool ContainsPoint(CoordXZ p)
         {
+            if (IsBrush) return Brush != null && Brush.Intersects(new BrushProbe(p, default, default, default, 1));
+
             if (IsRectangleFastPath)
             {
                 return ContainsPointFastRect(p);
@@ -1542,6 +1556,12 @@ namespace MarqueeDelete
 
         public bool IntersectsSegment(CoordXZ a, CoordXZ b)
         {
+            if (IsBrush)
+            {
+                return Brush != null && IsFiniteCoord(a) && IsFiniteCoord(b) &&
+                       Brush.Intersects(new BrushProbe(a, b, default, default, 2));
+            }
+
             if (!IsFinite())
             {
                 return false;
@@ -1592,6 +1612,14 @@ namespace MarqueeDelete
 
         public bool IntersectsAabb(float minX, float maxX, float minZ, float maxZ)
         {
+            if (IsBrush)
+            {
+                return Brush != null && minX <= maxX && minZ <= maxZ &&
+                       IsFiniteCoord(new CoordXZ(minX, minZ)) && IsFiniteCoord(new CoordXZ(maxX, maxZ)) &&
+                       Brush.Intersects(new BrushProbe(new CoordXZ(minX, minZ), new CoordXZ(maxX, minZ),
+                           new CoordXZ(maxX, maxZ), new CoordXZ(minX, maxZ), 4));
+            }
+
             if (!IsFinite() || maxX < MinX || minX > MaxX || maxZ < MinZ || minZ > MaxZ)
             {
                 return false;
@@ -1668,6 +1696,8 @@ namespace MarqueeDelete
                 return false;
             }
 
+            if (IsBrush) return Brush.Intersects(new BrushProbe(t0, t1, t2, default, 3));
+
             float tMinX = Math.Min(t0.X, Math.Min(t1.X, t2.X));
             float tMaxX = Math.Max(t0.X, Math.Max(t1.X, t2.X));
             float tMinZ = Math.Min(t0.Z, Math.Min(t1.Z, t2.Z));
@@ -1738,6 +1768,12 @@ namespace MarqueeDelete
             if (!IsFinite() || !IsFiniteCoord(center) || !IsFiniteCoord(halfU) || !IsFiniteCoord(halfV))
             {
                 return false;
+            }
+
+            if (IsBrush)
+            {
+                return Brush.Intersects(new BrushProbe(center - halfU - halfV, center + halfU - halfV,
+                    center + halfU + halfV, center - halfU + halfV, 4));
             }
 
             float extX = Math.Abs(halfU.X) + Math.Abs(halfV.X);
@@ -1970,7 +2006,7 @@ namespace MarqueeDelete
             return false;
         }
 
-        private static float PointToSegmentDistSq(CoordXZ a, CoordXZ b, CoordXZ p)
+        internal static float PointToSegmentDistSq(CoordXZ a, CoordXZ b, CoordXZ p)
         {
             float abx = b.X - a.X;
             float abz = b.Z - a.Z;
@@ -2012,7 +2048,7 @@ namespace MarqueeDelete
             return dist > qProj + bProj + 1e-4f;
         }
 
-        private static bool IsFiniteCoord(CoordXZ p)
+        internal static bool IsFiniteCoord(CoordXZ p)
         {
             return !float.IsNaN(p.X) && !float.IsInfinity(p.X) && !float.IsNaN(p.Z) && !float.IsInfinity(p.Z);
         }
@@ -2022,7 +2058,7 @@ namespace MarqueeDelete
             return p.X >= minX && p.X <= maxX && p.Z >= minZ && p.Z <= maxZ;
         }
 
-        private static bool PointInTriangle(CoordXZ p, CoordXZ a, CoordXZ b, CoordXZ c)
+        internal static bool PointInTriangle(CoordXZ p, CoordXZ a, CoordXZ b, CoordXZ c)
         {
             // Degenerate triangles can still intersect along their edges.
             if (Math.Abs(CoordXZ.Cross(b - a, c - a)) <= 1e-6f)
@@ -2038,7 +2074,7 @@ namespace MarqueeDelete
             return !(hasNeg && hasPos);
         }
 
-        private static bool SegmentsIntersect(CoordXZ a, CoordXZ b, CoordXZ c, CoordXZ d)
+        internal static bool SegmentsIntersect(CoordXZ a, CoordXZ b, CoordXZ c, CoordXZ d)
         {
             if (Math.Max(a.X, b.X) < Math.Min(c.X, d.X) || Math.Max(c.X, d.X) < Math.Min(a.X, b.X) ||
                 Math.Max(a.Z, b.Z) < Math.Min(c.Z, d.Z) || Math.Max(c.Z, d.Z) < Math.Min(a.Z, b.Z))
@@ -2758,11 +2794,12 @@ namespace MarqueeDelete
         public float DragEndY { get; set; }
         public PolygonDraftSession PolygonDraft { get; } = new PolygonDraftSession();
         public FreehandDraftSession FreehandDraft { get; } = new FreehandDraftSession();
+        internal BrushDraft BrushDraft { get; } = new BrushDraft();
 
         public bool HasPolygonDraft => PolygonDraft.HasDraft;
         public bool HasFreehandDraft => FreehandDraft.HasDraft;
-        public bool IsMouseButtonActive => PointerPressed || Dragging || FreehandDrawing;
-        public bool IsBusy => PointerPressed || Dragging || FreehandDrawing || PolygonDraft.HasDraft || FreehandDraft.HasDraft;
+        public bool IsMouseButtonActive => PointerPressed || Dragging || FreehandDrawing || BrushDraft.IsActive;
+        public bool IsBusy => IsMouseButtonActive || PolygonDraft.HasDraft || FreehandDraft.HasDraft;
 
         public bool SetMode(MarqueeSelectionMode targetMode)
         {
@@ -2783,9 +2820,7 @@ namespace MarqueeDelete
 
         public void CancelActiveInteraction()
         {
-            PointerPressed = false;
-            Dragging = false;
-            FreehandDrawing = false;
+            CancelMouseButtonOnly();
             PolygonDraft.Reset();
             FreehandDraft.Reset();
         }
@@ -2795,13 +2830,12 @@ namespace MarqueeDelete
             PointerPressed = false;
             Dragging = false;
             FreehandDrawing = false;
+            BrushDraft.Reset();
         }
 
         public void OnPermissionOrModalInterruption(bool abortPolygonDraft)
         {
-            PointerPressed = false;
-            Dragging = false;
-            FreehandDrawing = false;
+            CancelMouseButtonOnly();
             FreehandDraft.Reset();
             if (abortPolygonDraft)
             {
@@ -2842,6 +2876,12 @@ namespace MarqueeDelete
                 return res;
             }
 
+            if (BrushDraft.IsActive)
+            {
+                StepBrushDraw(in input, ref res);
+                return res;
+            }
+
             if (!input.HasActiveUndo && input.AllowInput && !input.ColorModalOpen && !input.MouseOverUi &&
                 !input.ImportantModalOpen && !input.HasQueuedDeletion &&
                 input.LeftPressedThisFrame && (PickSimilarArmed || input.HasCursorWorld))
@@ -2861,14 +2901,14 @@ namespace MarqueeDelete
             }
 
             if (input.HasActiveUndo || !input.AllowInput || input.ColorModalOpen || input.ImportantModalOpen ||
-                !input.HasPending || PolygonDraft.HasDraft || FreehandDraft.HasDraft || FreehandDrawing || Dragging)
+                !input.HasPending || PolygonDraft.HasDraft || FreehandDraft.HasDraft || FreehandDrawing || Dragging || BrushDraft.IsActive)
             {
                 PickSimilarArmed = false;
             }
 
             if (!input.AllowInput || input.ColorModalOpen || input.ImportantModalOpen)
             {
-                if (PointerPressed || Dragging || FreehandDrawing || FreehandDraft.HasDraft)
+                if (IsMouseButtonActive || FreehandDraft.HasDraft)
                 {
                     CancelMouseButtonOnly();
                     FreehandDraft.Reset();
@@ -2959,7 +2999,7 @@ namespace MarqueeDelete
                 }
             }
 
-            bool hasActiveStrokeOrDrag = Dragging || FreehandDrawing || FreehandDraft.HasDraft;
+            bool hasActiveStrokeOrDrag = Dragging || FreehandDrawing || FreehandDraft.HasDraft || BrushDraft.IsActive;
             EscapeAction escapeAction = MarqueePointerLogic.TryConsumeToolEscape(
                 input.EscapeGate,
                 input.FrameCount,
@@ -3086,6 +3126,24 @@ namespace MarqueeDelete
                     FreehandDrawing = true;
                     res.ShouldClearEmptyNotice = !input.HasPending;
                     res.Outcome = ToolStepOutcome.FreehandStrokeStarted;
+                }
+                return;
+            }
+
+            if (Mode == MarqueeSelectionMode.Brush)
+            {
+                if (BrushDraft.Start(input.PressGroundWorldXZ, BrushSettings.GetKind(input.BrushShape), input.BrushSize))
+                {
+                    res.ShouldClearEmptyNotice = !input.HasPending;
+                    if (input.LeftStillPressed)
+                    {
+                        res.Outcome = ToolStepOutcome.BrushStrokeStarted;
+                    }
+                    else
+                    {
+                        res.ClosedShape = BrushDraft.Finish();
+                        res.Outcome = ToolStepOutcome.CompleteBrushStroke;
+                    }
                 }
                 return;
             }
@@ -3218,6 +3276,32 @@ namespace MarqueeDelete
             res.ClosedShape = closedShape;
             res.Outcome = ToolStepOutcome.CompleteFreehandShape;
         }
+
+        private void StepBrushDraw(in ToolStepInput input, ref ToolStepResult res)
+        {
+            DragUpdateOutcome outcome = MarqueePointerLogic.ResolveDragUpdate(
+                input.AllowInput && !input.ColorModalOpen,
+                input.ImportantModalOpen, input.HasActiveUndo, input.HasQueuedDeletion, input.LeftStillPressed);
+
+            if (outcome == DragUpdateOutcome.Cancel)
+            {
+                BrushDraft.Reset();
+                res.ShouldResetHighlights = true;
+                res.Outcome = ToolStepOutcome.CancelledActiveInteraction;
+                return;
+            }
+
+            if (input.HasCursorWorld && !input.MouseOverUi)
+                BrushDraft.Append(input.CursorWorldXZ);
+            else
+                BrushDraft.Break();
+
+            if (outcome == DragUpdateOutcome.Complete)
+            {
+                res.ClosedShape = BrushDraft.Finish();
+                res.Outcome = ToolStepOutcome.CompleteBrushStroke;
+            }
+        }
     }
 
     public enum ToolStepOutcome : byte
@@ -3248,6 +3332,8 @@ namespace MarqueeDelete
         PickSimilarAtCursor = 23,
         CancelPickSimilarWithSound = 24,
         DeferredToUiGlobalUndoEscape = 25,
+        BrushStrokeStarted = 26,
+        CompleteBrushStroke = 27,
     }
 
     public struct ToolStepInput
@@ -3274,6 +3360,8 @@ namespace MarqueeDelete
         public bool RightPressedThisFrame;
         public bool LeftPressedThisFrame;
         public bool LeftStillPressed;
+        public int BrushShape;
+        public int BrushSize;
         public bool HasCursorWorld;
         public CoordXZ CursorWorldXZ;
         public float CursorWorldY;
@@ -3352,7 +3440,7 @@ namespace MarqueeDelete
 
         public static MarqueeSelectionMode SanitizeSelectionMode(int rawMode)
         {
-            return (rawMode >= (int)MarqueeSelectionMode.Rectangle && rawMode <= (int)MarqueeSelectionMode.Freehand)
+            return (rawMode >= (int)MarqueeSelectionMode.Rectangle && rawMode <= (int)MarqueeSelectionMode.Brush)
                 ? (MarqueeSelectionMode)rawMode
                 : MarqueeSelectionMode.Rectangle;
         }
@@ -3365,6 +3453,8 @@ namespace MarqueeDelete
                     return MarqueeSelectionMode.Polygon;
                 case MarqueeSelectionMode.Polygon:
                     return MarqueeSelectionMode.Freehand;
+                case MarqueeSelectionMode.Freehand:
+                    return MarqueeSelectionMode.Brush;
                 default:
                     return MarqueeSelectionMode.Rectangle;
             }
