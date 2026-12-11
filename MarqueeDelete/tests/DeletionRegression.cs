@@ -874,9 +874,10 @@ class DeletionRegression
             "The geometry case documents that it compares both ends and still not the curve");
 
         // The cache holds the verdict taken at resume; it does not hold where the junction stands now.
-        int positionCheck = missBody.IndexOf("PositionAllowsRebuild(em, rec.StartNode, rec.StartPos, RecordedNodeDriftTolerance", StringComparison.Ordinal);
+        int positionCheck = missBody.IndexOf("PositionAllowsRebuild(em, rec.StartNode, rec.StartPos, driftTolerance", StringComparison.Ordinal);
         int cacheRead = missBody.IndexOf("snap.Verdicts.TryGet(netIndex", StringComparison.Ordinal);
-        Check(positionCheck >= 0 && cacheRead > positionCheck,
+        Check(positionCheck >= 0 && cacheRead > positionCheck &&
+              missBody.Contains("float driftTolerance = EffectiveNodeDriftTolerance(snap);"),
             "A resumed batch re-checks both junction positions before it reads the cached verdicts");
         Check(undoSourceForVerdicts.Contains("public float3 SubmittedStartPos;") &&
               undoSourceForVerdicts.Contains("public float3 SubmittedEndPos;"),

@@ -2460,7 +2460,7 @@ namespace MarqueeDelete
             m_DeferredDeletionNodes = null;
             m_BlockedDeletionNodes = null;
             m_RootImpact = null;
-            PushBulkDeleteSnapshot(m_UndoManager.FinalizeDeferredCaptureDetached());
+            PushBulkDeleteSnapshot(m_UndoManager.FinalizeDeferredCaptureDetached(EntityManager));
             if (m_PendingAuditLog != null)
             {
                 if (m_TaskRecord != null)
@@ -2777,7 +2777,9 @@ namespace MarqueeDelete
             }
 
             m_UndoManager.UseTempModeForBuildingUnits = allowTempBuildingMode;
-            m_UndoManager.EnableSpatialBuildingBatching = allowTempBuildingMode;
+            // Strict 1 whole building per 2-frame Temp -> ApplyTool cycle (~30 buildings/sec at 60fps)
+            // prevents cross-lot interference on large edge buildings whose footprints exceed 64m.
+            m_UndoManager.EnableSpatialBuildingBatching = false;
 
             var waterSystem = World.GetExistingSystemManaged<WaterSystem>();
             var objSearch = World.GetExistingSystemManaged<Game.Objects.SearchSystem>();

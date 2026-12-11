@@ -101,9 +101,14 @@ internal static class HarnessProgram
         Run("scenario 56 (wide-fallback snap onto unrelated junction retries cleanly and NetData.m_ConnectLayers filters cross-layer nodes)", ScenarioWideFallbackRetryAndCrossLayerFilter);
         Run("scenario 57 (EntityRemapTable resolves chained rebuilt entities for DeleteCreated and AttachedParent)", ScenarioEntityRemapTableChainedUndo);
         Run("scenario 58 (GlobalUndo captures, detects mutation on, and restores Game.Net.Roundabout in-place)", ScenarioGlobalUndoRoundaboutSync);
+        Run("scenario 59 (uninterrupted undo accepts surviving boundary node drift up to 12m and still rejects >12m)", ScenarioUninterruptedBoundaryDriftTolerance);
+        Run("scenario 60 (Temp building final wave never completes on Frame F before ApplyTool runs)", ScenarioTempFinalWaveWaitsForApplyFrame);
+        Run("scenario 61 (SanitizePendingTemp clears Cancel on created Temps and neutralizes Delete on surviving neighbors)", ScenarioSanitizePendingTempFlags);
+        Run("scenario 62 (FinalizeDeferredCaptureDetached salvages collateral-dead frozen roots while skipping live unsubmitted roots)", ScenarioFinalizeDeferredCaptureSalvagesCollateralDeadRoots);
+        Run("scenario 63 (ResolveAttachedParent matches split/merged restored edge roads via Bezier curve distance)", ScenarioResolveAttachedParentSplitAndMergedRoad);
 
         Console.WriteLine(s_Failures == 0
-            ? "Undo harness: 58 scenarios, " + s_Checks + " checks passed"
+            ? "Undo harness: 63 scenarios, " + s_Checks + " checks passed"
             : "Undo harness: " + s_Failures + " of " + s_Checks + " checks failed");
         return s_Failures == 0 ? 0 : 1;
     }
@@ -4233,5 +4238,266 @@ internal static class HarnessProgram
             }
         }
         Check(removedRoundabout, "scenario 58: Roundabout component is removed in-place on undo");
+    }
+
+    // 59. On an unpaused uninterrupted undo, surviving boundary nodes that shifted 4.37m..10m
+    //     when CS2 regenerated the junction are accepted and snapped cleanly; drift >12m is still rejected.
+    private static void ScenarioUninterruptedBoundaryDriftTolerance()
+    {
+        var em = new EntityManager();
+        Entity roadPrefab = MakeNetPrefab(em, 8601);
+
+        Entity boundaryNode = em.Make(8610);
+        Entity innerNode = em.Make(8611);
+        Entity farBoundaryNode = em.Make(8612);
+        em.AddComponentData(boundaryNode, new Game.Net.Node { m_Position = new float3(0f, 0f, 0f), m_Rotation = quaternion.identity });
+        em.AddComponentData(innerNode, new Game.Net.Node { m_Position = new float3(40f, 0f, 0f), m_Rotation = quaternion.identity });
+        em.AddComponentData(farBoundaryNode, new Game.Net.Node { m_Position = new float3(80f, 0f, 0f), m_Rotation = quaternion.identity });
+
+        Entity edge1 = MakeEdge(em, 8620, roadPrefab, boundaryNode, innerNode, 0f, 40f);
+        Entity edge2 = MakeEdge(em, 8621, roadPrefab, innerNode, farBoundaryNode, 40f, 80f);
+        em.Buffer(boundaryNode, new Game.Net.ConnectedEdge { m_Edge = edge1 });
+        em.Buffer(innerNode, new Game.Net.ConnectedEdge { m_Edge = edge1 }, new Game.Net.ConnectedEdge { m_Edge = edge2 });
+        em.Buffer(farBoundaryNode, new Game.Net.ConnectedEdge { m_Edge = edge2 });
+
+        var roots = new HashSet<Entity> { edge1, edge2 };
+        var manager = Capture(em, new DeletionPlan(roots, roots, new HashSet<Entity>(), new HashSet<Entity>(), new HashSet<Entity>()));
+
+        // Delete both edges and innerNode; both boundary nodes survive.
+        em.DestroyEntity(edge1);
+        em.DestroyEntity(edge2);
+        em.DestroyEntity(innerNode);
+        em.Buffer<Game.Net.ConnectedEdge>(boundaryNode);
+        em.Buffer<Game.Net.ConnectedEdge>(farBoundaryNode);
+
+        // Shift boundaryNode by 6.5m (exceeds old 4.0m cap, within 12.0m uninterrupted tolerance),
+        // and shift farBoundaryNode by 15.0m (exceeds 12.0m tolerance -> must still be rejected).
+        em.SetComponentData(boundaryNode, new Game.Net.Node { m_Position = new float3(-6.5f, 0f, 0f), m_Rotation = quaternion.identity });
+        em.SetComponentData(farBoundaryNode, new Game.Net.Node { m_Position = new float3(95.0f, 0f, 0f), m_Rotation = quaternion.identity });
+
+        Check(manager.StartUndo(UndoAssetMask.All), "scenario 59: uninterrupted undo starts");
+        var courses = new List<Game.Tools.NetCourse>();
+        bool done = false;
+        for (int s = 0; s < 4 && !done; s++)
+        {
+            var buf = new EntityCommandBuffer();
+            UnityEngine.Time.frameCount += 5;
+            manager.Step(em, buf, out done);
+            courses.AddRange(ReadEmittedComponents<Game.Tools.NetCourse>(buf));
+        }
+        Check(done, "scenario 59: undo finishes");
+        Check(courses.Count == 1, "scenario 59: 6.5m boundary drift road restores while 15.0m drift road is rejected");
+        Check(courses.Count == 1 && courses[0].m_StartPosition.m_Entity == boundaryNode &&
+              math.abs(courses[0].m_StartPosition.m_Position.x - (-6.5f)) < 1e-3f,
+            "scenario 59: restored edge snaps start position to drifted boundaryNode");
+        Check(manager.NetPositionRejected == 1, "scenario 59: exactly 1 road (>12m drift) rejected by position guard");
+    }
+
+    // 60. In Temp mode with spatial batching enabled, a final wave of <8 buildings (with no trailing ops)
+    //     must NOT complete on Frame F before Frame F+1 runs ApplyTool; it completes cleanly on Frame F+2.
+    private static void ScenarioTempFinalWaveWaitsForApplyFrame()
+    {
+        var em = new EntityManager();
+        Entity bldPrefab = MakeObjectPrefab(em, 8701);
+
+        var roots = new HashSet<Entity>();
+        for (int i = 0; i < SpatialBuildingBatcher.MinBatchBuildingCount; i++)
+        {
+            Entity b = em.Make(8710 + i);
+            em.AddComponentData(b, new Game.Prefabs.PrefabRef { m_Prefab = bldPrefab });
+            em.AddComponentData(b, new Game.Objects.Transform { m_Position = new float3(i * 120f, 0f, 0f), m_Rotation = quaternion.identity });
+            em.AddComponentData(b, new Game.Buildings.Building());
+            roots.Add(b);
+        }
+
+        var manager = Capture(em, new DeletionPlan(roots, roots, new HashSet<Entity>(), new HashSet<Entity>(), new HashSet<Entity>()));
+        foreach (Entity b in roots) em.DestroyEntity(b);
+
+        manager.UseTempModeForBuildingUnits = true;
+        manager.EnableSpatialBuildingBatching = true;
+        Check(manager.StartUndo(UndoAssetMask.All), "scenario 60: Temp-mode spatial undo starts");
+
+        UnityEngine.Time.frameCount += 5;
+        var buf1 = new EntityCommandBuffer();
+        manager.Step(em, buf1, out bool done1);
+        Check(!done1, "scenario 60: Frame F emitting final Temp wave (<8 buildings) MUST NOT complete on Frame F");
+        Check(manager.HasActiveUndo, "scenario 60: HasActiveUndo remains true while awaiting Frame F+1 ApplyTool");
+        Check(manager.ConsumeTempBuildingEmitted(), "scenario 60: TempBuildingEmitted flag is raised on Frame F");
+        Check(ReadEmittedComponents<Game.Tools.CreationDefinition>(buf1).Count == SpatialBuildingBatcher.MinBatchBuildingCount,
+            "scenario 60: all 6 isolated buildings emitted as Temp carriers on Frame F");
+
+        // Frame F+1 is reserved for ApplyTool; Step must wait until Frame F+2.
+        UnityEngine.Time.frameCount += 1;
+        var bufMid = new EntityCommandBuffer();
+        bool steppedMid = manager.Step(em, bufMid, out bool doneMid);
+        Check(!steppedMid && !doneMid, "scenario 60: Frame F+1 does not advance Step before ApplyTool finishes");
+
+        UnityEngine.Time.frameCount += 1;
+        var buf2 = new EntityCommandBuffer();
+        manager.Step(em, buf2, out bool done2);
+        Check(done2 && !manager.HasActiveUndo, "scenario 60: Frame F+2 completes undo cleanly after ApplyTool");
+        Check(manager.HasPendingConnectionRefresh, "scenario 60: ConnectionRefresh is queued on Frame F+2 after apply");
+    }
+
+    // 61. SanitizePendingTemp zeroes cost/value, clears TempFlags.Cancel on newly created Temps
+    //     (m_Original == Entity.Null), and converts TempFlags.Delete -> TempFlags.Cancel on surviving neighbors.
+    private static void ScenarioSanitizePendingTempFlags()
+    {
+        var createdCancelled = new Game.Tools.Temp
+        {
+            m_Original = Entity.Null,
+            m_Flags = Game.Tools.TempFlags.Create | Game.Tools.TempFlags.Cancel,
+            m_Cost = 5000,
+            m_Value = 2500,
+        };
+        bool mod1 = MarqueeDeleteUndoSystem.SanitizePendingTemp(ref createdCancelled, out bool cleared1, out bool neut1);
+        Check(mod1 && cleared1 && !neut1, "scenario 61: created Temp reports Cancel cleared");
+        Check((createdCancelled.m_Flags & Game.Tools.TempFlags.Cancel) == 0 &&
+              (createdCancelled.m_Flags & Game.Tools.TempFlags.Create) != 0 &&
+              createdCancelled.m_Cost == 0 && createdCancelled.m_Value == 0,
+            "scenario 61: created Temp strips Cancel, preserves Create, zeroes Cost & Value");
+
+        var neighborDelete = new Game.Tools.Temp
+        {
+            m_Original = new Entity { Index = 42, Version = 1 },
+            m_Flags = Game.Tools.TempFlags.Delete,
+            m_Cost = -100,
+            m_Value = 100,
+        };
+        bool mod2 = MarqueeDeleteUndoSystem.SanitizePendingTemp(ref neighborDelete, out bool cleared2, out bool neut2);
+        Check(mod2 && !cleared2 && neut2, "scenario 61: surviving neighbor Temp reports Delete neutralized");
+        Check((neighborDelete.m_Flags & Game.Tools.TempFlags.Delete) == 0 &&
+              (neighborDelete.m_Flags & Game.Tools.TempFlags.Cancel) != 0 &&
+              neighborDelete.m_Cost == 0 && neighborDelete.m_Value == 0,
+            "scenario 61: surviving neighbor Temp replaces Delete with Cancel so ApplyObjectsSystem leaves it intact");
+    }
+
+    // 62. FinalizeDeferredCaptureDetached(em) salvages pre-frozen roots that died as collateral
+    //     during earlier batches while still excluding unsubmitted roots that remain alive.
+    private static void ScenarioFinalizeDeferredCaptureSalvagesCollateralDeadRoots()
+    {
+        var em = new EntityManager();
+        Entity bldPrefab = MakeObjectPrefab(em, 8801);
+
+        Entity b1Submitted = em.Make(8810);
+        Entity b2CollateralDead = em.Make(8811);
+        Entity b3StillAlive = em.Make(8812);
+        Entity[] all = { b1Submitted, b2CollateralDead, b3StillAlive };
+        for (int i = 0; i < all.Length; i++)
+        {
+            em.AddComponentData(all[i], new Game.Prefabs.PrefabRef { m_Prefab = bldPrefab });
+            em.AddComponentData(all[i], new Game.Objects.Transform { m_Position = new float3(i * 30f, 0f, 0f), m_Rotation = quaternion.identity });
+            em.AddComponentData(all[i], new Game.Buildings.Building());
+        }
+
+        var fullRoots = new HashSet<Entity> { b1Submitted, b2CollateralDead, b3StillAlive };
+        var fullPlan = new DeletionPlan(fullRoots, fullRoots, new HashSet<Entity>(), new HashSet<Entity>(), new HashSet<Entity>());
+        var manager = new DeletionUndoManager();
+        manager.PrepareBatchedCapture(em, fullPlan);
+
+        // Batch 1 submits only b1Submitted; CS2 auto-deletes b2CollateralDead as collateral while b3StillAlive survives.
+        var batch1Roots = new HashSet<Entity> { b1Submitted };
+        manager.RecordSubmittedBatch(em, new DeletionPlan(batch1Roots, batch1Roots, new HashSet<Entity>(), new HashSet<Entity>(), new HashSet<Entity>()));
+        em.DestroyEntity(b1Submitted);
+        em.AddComponentData(b2CollateralDead, new Game.Common.Deleted());
+
+        var detached = manager.FinalizeDeferredCaptureDetached(em);
+        Check(detached != null && detached.TotalCount == 2,
+            "scenario 62: finalized snapshot salvages collateral-dead b2CollateralDead (count=2) and excludes alive b3StillAlive");
+
+        Check(manager.StartDetachedUndo(detached, UndoAssetMask.All), "scenario 62: detached undo starts");
+        var buf = new EntityCommandBuffer();
+        UnityEngine.Time.frameCount += 5;
+        manager.Step(em, buf, out bool done);
+        if (!done)
+        {
+            UnityEngine.Time.frameCount += 5;
+            manager.Step(em, buf, out done);
+        }
+        var objDefs = ReadEmittedComponents<Game.Tools.ObjectDefinition>(buf);
+        Check(objDefs.Count == 2, "scenario 62: both b1Submitted and collateral-dead b2CollateralDead restore");
+        Check(objDefs.Any(o => math.abs(o.m_Position.x - 0f) < 1e-3f) &&
+              objDefs.Any(o => math.abs(o.m_Position.x - 30f) < 1e-3f) &&
+              !objDefs.Any(o => math.abs(o.m_Position.x - 60f) < 1e-3f),
+            "scenario 62: restored positions match b1 & b2 only, not surviving b3");
+    }
+
+    // 63. ResolveAttachedParent matches a restored road edge via Bezier curve distance even when
+    //     merging/extending shifts its midpoint >15m away, and disambiguates a split road at the old midpoint.
+    private static void ScenarioResolveAttachedParentSplitAndMergedRoad()
+    {
+        var em = new EntityManager();
+        Entity roadPrefab = MakeNetPrefab(em, 8901);
+        Entity bldPrefab = MakeObjectPrefab(em, 8902);
+
+        // Original edge spans x = [0, 40] (midpoint at x = 20, z = 0).
+        Entity n0 = em.Make(8910);
+        Entity n1 = em.Make(8911);
+        em.AddComponentData(n0, new Game.Net.Node { m_Position = new float3(0f, 0f, 0f), m_Rotation = quaternion.identity });
+        em.AddComponentData(n1, new Game.Net.Node { m_Position = new float3(40f, 0f, 0f), m_Rotation = quaternion.identity });
+        Entity origEdge = MakeEdge(em, 8912, roadPrefab, n0, n1, 0f, 40f);
+
+        // Building attached to origEdge, positioned at (28, 0, 8) (closer to the [20, 40] half if split).
+        Entity bld = em.Make(8913);
+        em.AddComponentData(bld, new Game.Prefabs.PrefabRef { m_Prefab = bldPrefab });
+        em.AddComponentData(bld, new Game.Objects.Transform { m_Position = new float3(28f, 0f, 8f), m_Rotation = quaternion.identity });
+        em.AddComponentData(bld, new Game.Buildings.Building());
+        em.AddComponentData(bld, new Game.Objects.Attached { m_Parent = origEdge });
+
+        // Case A: merged/extended road spanning x = [0, 100] (midpoint at x = 50 -> 30m away from old midpoint 20!).
+        {
+            var roots = new HashSet<Entity> { bld };
+            var manager = Capture(em, new DeletionPlan(roots, roots, new HashSet<Entity>(), new HashSet<Entity>(), new HashSet<Entity>()));
+            em.DestroyEntity(bld);
+            em.DestroyEntity(origEdge);
+
+            Entity m0 = em.Make(8920);
+            Entity m1 = em.Make(8921);
+            em.AddComponentData(m0, new Game.Net.Node { m_Position = new float3(0f, 0f, 0f), m_Rotation = quaternion.identity });
+            em.AddComponentData(m1, new Game.Net.Node { m_Position = new float3(100f, 0f, 0f), m_Rotation = quaternion.identity });
+            Entity mergedEdge = MakeEdge(em, 8922, roadPrefab, m0, m1, 0f, 100f);
+
+            Check(manager.StartUndo(UndoAssetMask.Buildings), "scenario 63A: merged-road attached undo starts");
+            var buf = new EntityCommandBuffer();
+            UnityEngine.Time.frameCount += 5;
+            manager.Step(em, buf, out bool done);
+            Check(done, "scenario 63A: building restores");
+            var defs = ReadEmittedComponents<Game.Tools.CreationDefinition>(buf);
+            Check(defs.Count == 1 && defs[0].m_Attached == mergedEdge,
+                "scenario 63A: Attached building relinks to merged road whose midpoint shifted 30m away");
+
+            em.DestroyEntity(mergedEdge);
+            em.DestroyEntity(m0);
+            em.DestroyEntity(m1);
+        }
+
+        // Case B: road split right at old midpoint x = 20 into [0, 20] and [20, 40]; building at x = 28 must pick [20, 40].
+        {
+            Entity origEdge2 = MakeEdge(em, 8930, roadPrefab, n0, n1, 0f, 40f);
+            Entity bld2 = em.Make(8931);
+            em.AddComponentData(bld2, new Game.Prefabs.PrefabRef { m_Prefab = bldPrefab });
+            em.AddComponentData(bld2, new Game.Objects.Transform { m_Position = new float3(28f, 0f, 8f), m_Rotation = quaternion.identity });
+            em.AddComponentData(bld2, new Game.Buildings.Building());
+            em.AddComponentData(bld2, new Game.Objects.Attached { m_Parent = origEdge2 });
+
+            var roots = new HashSet<Entity> { bld2 };
+            var manager = Capture(em, new DeletionPlan(roots, roots, new HashSet<Entity>(), new HashSet<Entity>(), new HashSet<Entity>()));
+            em.DestroyEntity(bld2);
+            em.DestroyEntity(origEdge2);
+
+            Entity sMid = em.Make(8932);
+            em.AddComponentData(sMid, new Game.Net.Node { m_Position = new float3(20f, 0f, 0f), m_Rotation = quaternion.identity });
+            Entity leftHalf = MakeEdge(em, 8933, roadPrefab, n0, sMid, 0f, 20f);
+            Entity rightHalf = MakeEdge(em, 8934, roadPrefab, sMid, n1, 20f, 40f);
+
+            Check(manager.StartUndo(UndoAssetMask.Buildings), "scenario 63B: split-road attached undo starts");
+            var buf = new EntityCommandBuffer();
+            UnityEngine.Time.frameCount += 5;
+            manager.Step(em, buf, out bool done);
+            Check(done, "scenario 63B: building restores");
+            var defs = ReadEmittedComponents<Game.Tools.CreationDefinition>(buf);
+            Check(defs.Count == 1 && defs[0].m_Attached == rightHalf && defs[0].m_Attached != leftHalf,
+                "scenario 63B: Attached building disambiguates midpoint-split road and picks the half facing the building");
+        }
     }
 }

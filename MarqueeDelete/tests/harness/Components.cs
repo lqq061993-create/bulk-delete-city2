@@ -639,10 +639,11 @@ namespace Game.Tools
         Parent = 2048,
         Combine = 4096,
         RemoveCost = 8192,
-        Cancel = 16384,
-        SubDetail = 32768,
-        Duplicate = 65536,
-        ModifyEdge = 131072,
+        Optional = 16384,
+        Cancel = 32768,
+        SubDetail = 65536,
+        Duplicate = 131072,
+        ModifyEdge = 262144,
     }
 
     public enum ApplyMode : int { None = 0, Apply = 1, Clear = 2 }
