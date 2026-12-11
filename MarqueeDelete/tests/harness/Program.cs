@@ -96,9 +96,14 @@ internal static class HarnessProgram
         Run("scenario 51 (split or merged restored roads still trigger roadside refresh)", ScenarioRestoredRoadRefreshGeometry);
         Run("scenario 52 (restored buildings still expect a road that was removed earlier)", ScenarioRestoredBuildingNeedsMissingRoad);
         Run("scenario 53 (terrain length delta on known junctions stays claimed and drifted roads still refresh)", ScenarioTerrainLengthDeltaAndDriftedRefresh);
+        Run("scenario 54 (whole-building Temp-Apply mode emits non-Permanent carriers without Deleted and isolates waves)", ScenarioTempModeBuildingUnitEmission);
+        Run("scenario 55 (SpatialBuildingBatcher isolates nearby or shared-road buildings and batches distant ones)", ScenarioSpatialBuildingBatcherIsolation);
+        Run("scenario 56 (wide-fallback snap onto unrelated junction retries cleanly and NetData.m_ConnectLayers filters cross-layer nodes)", ScenarioWideFallbackRetryAndCrossLayerFilter);
+        Run("scenario 57 (EntityRemapTable resolves chained rebuilt entities for DeleteCreated and AttachedParent)", ScenarioEntityRemapTableChainedUndo);
+        Run("scenario 58 (GlobalUndo captures, detects mutation on, and restores Game.Net.Roundabout in-place)", ScenarioGlobalUndoRoundaboutSync);
 
         Console.WriteLine(s_Failures == 0
-            ? "Undo harness: 53 scenarios, " + s_Checks + " checks passed"
+            ? "Undo harness: 58 scenarios, " + s_Checks + " checks passed"
             : "Undo harness: " + s_Failures + " of " + s_Checks + " checks failed");
         return s_Failures == 0 ? 0 : 1;
     }
@@ -4010,4 +4015,223 @@ internal static class HarnessProgram
             "scenario 48: prop ObjectDefinition.m_ColorVariationNumber is restored");
     }
 
+    // 54. Whole-building Temp-Apply mode emits CreationDefinition without CreationFlags.Permanent,
+    //     omits Deleted on carriers (so PostTool -> Modification1..End -> ApplyTool promotes them),
+    //     and flags UndoBuildingRefreshTarget.RestoredViaTempApply.
+    private static void ScenarioTempModeBuildingUnitEmission()
+    {
+        var em = new EntityManager();
+        Entity bldPrefab = em.Make(8101);
+        em.AddComponentData(bldPrefab, new Game.Prefabs.ObjectData { m_Archetype = new EntityArchetype { m_Archetype = (IntPtr)1 } });
+        em.AddComponentData(bldPrefab, new Game.Prefabs.BuildingData { m_Flags = Game.Prefabs.BuildingFlags.RequireRoad });
+        Entity propPrefab = em.Make(8102);
+        em.AddComponentData(propPrefab, new Game.Prefabs.ObjectData { m_Archetype = new EntityArchetype { m_Archetype = (IntPtr)1 } });
+
+        Entity bld = em.Make(8110);
+        em.AddComponentData(bld, new Game.Prefabs.PrefabRef { m_Prefab = bldPrefab });
+        em.AddComponentData(bld, new Game.Objects.Object());
+        em.AddComponentData(bld, new Game.Buildings.Building());
+        em.AddComponentData(bld, new Game.Objects.Transform { m_Position = new float3(20f, 0f, 20f), m_Rotation = quaternion.identity });
+
+        Entity prop = em.Make(8111);
+        em.AddComponentData(prop, new Game.Prefabs.PrefabRef { m_Prefab = propPrefab });
+        em.AddComponentData(prop, new Game.Objects.Object());
+        em.AddComponentData(prop, new Game.Objects.Surface());
+        em.AddComponentData(prop, new Game.Objects.Transform { m_Position = new float3(50f, 0f, 50f), m_Rotation = quaternion.identity });
+
+        var roots = new HashSet<Entity> { bld, prop };
+        var manager = Capture(em, new DeletionPlan(roots, roots, new HashSet<Entity>(), new HashSet<Entity>(), new HashSet<Entity>()));
+        manager.UseTempModeForBuildingUnits = true;
+        em.DestroyEntity(bld);
+        em.DestroyEntity(prop);
+
+        Check(manager.StartUndo(UndoAssetMask.All), "scenario 54: undo starts");
+        UnityEngine.Time.frameCount += 5;
+        var bldBuf = new EntityCommandBuffer();
+        manager.Step(em, bldBuf, out bool done1);
+        Check(!done1, "scenario 54: non-building prop waits for next frame so Temp wave stays pure");
+        Check(manager.ConsumeTempBuildingEmitted(), "scenario 54: ConsumeTempBuildingEmitted reports true after Temp building emit");
+
+        var defs = ReadEmittedComponents<Game.Tools.CreationDefinition>(bldBuf);
+        Check(defs.Count == 1 && defs[0].m_Prefab == bldPrefab && (defs[0].m_Flags & Game.Tools.CreationFlags.Permanent) == 0,
+            "scenario 54: building CreationDefinition omits CreationFlags.Permanent in Temp mode");
+        bool hasDeletedCmd = false;
+        for (int i = 0; i < bldBuf.Commands.Count; i++)
+        {
+            if (bldBuf.Commands[i].Kind == EntityCommandBuffer.Kind.AddComponent && bldBuf.Commands[i].Type == typeof(Game.Common.Deleted))
+                hasDeletedCmd = true;
+        }
+        Check(!hasDeletedCmd, "scenario 54: Temp-mode building carrier omits Deleted until ApplyTool frame");
+
+        // Drain remaining prop step
+        var propBuf = new EntityCommandBuffer();
+        for (int i = 0; i < 6 && manager.HasActiveUndo; i++)
+        {
+            UnityEngine.Time.frameCount += 5;
+            manager.Step(em, propBuf, out _);
+        }
+        Check(!manager.HasActiveUndo, "scenario 54: remaining prop finishes cleanly");
+        var refreshBlds = new List<UndoBuildingRefreshTarget>();
+        Check(manager.TryConsumeConnectionRefresh(refreshBlds, null) && refreshBlds.Count == 1 && refreshBlds[0].RestoredViaTempApply,
+            "scenario 54: UndoBuildingRefreshTarget records RestoredViaTempApply = true");
+    }
+
+    // 55. SpatialBuildingBatcher partitions 6+ buildings into mutually isolated waves (>64m, distinct road edge).
+    private static void ScenarioSpatialBuildingBatcherIsolation()
+    {
+        Entity roadA = new Entity { Index = 8201, Version = 1 };
+        Entity roadB = new Entity { Index = 8202, Version = 1 };
+        var slots = new[]
+        {
+            new SpatialBuildingBatcher.SpatialBuildingSlot { Position = new float3(0f, 0f, 0f), OriginalRoadEdge = roadA },
+            new SpatialBuildingBatcher.SpatialBuildingSlot { Position = new float3(20f, 0f, 0f), OriginalRoadEdge = roadB }, // <64m from [0]
+            new SpatialBuildingBatcher.SpatialBuildingSlot { Position = new float3(100f, 0f, 0f), OriginalRoadEdge = roadA }, // same road edge as [0]
+            new SpatialBuildingBatcher.SpatialBuildingSlot { Position = new float3(200f, 0f, 0f), OriginalRoadEdge = roadB }, // far & distinct from [0]
+            new SpatialBuildingBatcher.SpatialBuildingSlot { Position = new float3(300f, 0f, 0f), OriginalRoadEdge = Entity.Null }, // far from [0] and [3]
+            new SpatialBuildingBatcher.SpatialBuildingSlot { Position = new float3(400f, 0f, 0f), OriginalRoadEdge = Entity.Null }, // far from all
+        };
+
+        List<List<int>> waves = SpatialBuildingBatcher.PartitionIndicesIntoSpatialBatches(slots);
+        Check(waves.Count == 2, "scenario 55: 6 slots pack into 2 conflict-free waves (got " + waves.Count + ")");
+        Check(waves[0].Contains(0) && !waves[0].Contains(1) && !waves[0].Contains(2) && waves[0].Contains(3) && waves[0].Contains(4) && waves[0].Contains(5),
+            "scenario 55: wave 0 excludes nearby (<64m) and same-road buildings while batching distant ones");
+        Check(waves[1].Contains(1) && waves[1].Contains(2),
+            "scenario 55: conflicting slots land together in wave 1 (>64m apart & distinct road edges)");
+    }
+
+    // 56. Speculative wide fallback (0.5m..2.0m) onto an unrelated foreign junction drops the snap
+    //     instead of incrementing NetIdentityRejected, AND NetData.m_ConnectLayers skips cross-layer nodes.
+    private static void ScenarioWideFallbackRetryAndCrossLayerFilter()
+    {
+        var em = new EntityManager();
+        Entity roadPrefab = em.Make(8301);
+        em.AddComponentData(roadPrefab, new Game.Prefabs.NetData { m_ConnectLayers = Game.Net.Layer.Road });
+        Entity pipePrefab = em.Make(8302);
+        em.AddComponentData(pipePrefab, new Game.Prefabs.NetData { m_ConnectLayers = Game.Net.Layer.WaterPipe });
+
+        // Road to delete and restore: (0,0,0) -> (20,0,0)
+        Entity nStart = em.Make(8310);
+        Entity nEnd = em.Make(8311);
+        em.AddComponentData(nStart, new Game.Net.Node { m_Position = new float3(0f, 0f, 0f), m_Rotation = quaternion.identity });
+        em.AddComponentData(nEnd, new Game.Net.Node { m_Position = new float3(20f, 0f, 0f), m_Rotation = quaternion.identity });
+        Entity edge = MakeEdge(em, 8312, roadPrefab, nStart, nEnd, 0f, 20f);
+        em.Buffer(nStart, new Game.Net.ConnectedEdge { m_Edge = edge });
+        em.Buffer(nEnd, new Game.Net.ConnectedEdge { m_Edge = edge });
+
+        var roots = new HashSet<Entity> { edge };
+        var manager = Capture(em, new DeletionPlan(roots, roots, new HashSet<Entity>(), new HashSet<Entity>(), new HashSet<Entity>()));
+        em.DestroyEntity(edge);
+        em.DestroyEntity(nStart);
+        em.DestroyEntity(nEnd);
+
+        // Place an unrelated live road junction 1.2m away (inside wide fallback 0.5m..2.0m) with a foreign edge,
+        // PLUS a water-pipe node at exact (20,0,0) on a different ConnectLayer!
+        Entity foreignNode = em.Make(8320);
+        Entity foreignFar = em.Make(8321);
+        em.AddComponentData(foreignNode, new Game.Net.Node { m_Position = new float3(1.2f, 0f, 0f), m_Rotation = quaternion.identity });
+        em.AddComponentData(foreignNode, new Game.Prefabs.PrefabRef { m_Prefab = roadPrefab });
+        em.AddComponentData(foreignFar, new Game.Net.Node { m_Position = new float3(1.2f, 0f, 25f), m_Rotation = quaternion.identity });
+        Entity foreignEdge = MakeEdge(em, 8322, roadPrefab, foreignNode, foreignFar, 0f, 25f);
+        em.Buffer(foreignNode, new Game.Net.ConnectedEdge { m_Edge = foreignEdge });
+        em.Buffer(foreignFar, new Game.Net.ConnectedEdge { m_Edge = foreignEdge });
+
+        Entity pipeNode = em.Make(8330);
+        em.AddComponentData(pipeNode, new Game.Net.Node { m_Position = new float3(20f, 0f, 0f), m_Rotation = quaternion.identity });
+        em.AddComponentData(pipeNode, new Game.Prefabs.PrefabRef { m_Prefab = pipePrefab });
+        em.Buffer(pipeNode, new Game.Net.ConnectedEdge { m_Edge = foreignEdge });
+
+        Check(manager.StartUndo(UndoAssetMask.All), "scenario 56: undo starts");
+        var buf = new EntityCommandBuffer();
+        UnityEngine.Time.frameCount += 5;
+        manager.Step(em, buf, out bool done);
+        Check(done || !manager.HasActiveUndo || ReadEmittedComponents<Game.Tools.NetCourse>(buf).Count == 1,
+            "scenario 56: road emits without being rejected by foreign wide-snap or cross-layer pipe node");
+        var courses = ReadEmittedComponents<Game.Tools.NetCourse>(buf);
+        Check(courses.Count == 1 && courses[0].m_StartPosition.m_Entity == Entity.Null && courses[0].m_EndPosition.m_Entity == Entity.Null,
+            "scenario 56: speculative foreign road snap was dropped and cross-layer pipe node was ignored");
+        Check(manager.NetIdentityRejected == 0, "scenario 56: NetIdentityRejected stays 0");
+    }
+
+    // 57. EntityRemapTable maps deleted original entity to its rebuilt live replacement and resolves chained hops.
+    private static void ScenarioEntityRemapTableChainedUndo()
+    {
+        var em = new EntityManager();
+        Entity prefab = em.Make(8401);
+        Entity orig = em.Make(8410);
+        em.AddComponentData(orig, new Game.Prefabs.PrefabRef { m_Prefab = prefab });
+        em.DestroyEntity(orig);
+
+        var table = new EntityRemapTable();
+        float3 pos = new float3(10f, 0f, 15f);
+        table.ExpectObject(orig, prefab, 777, pos, quaternion.identity);
+        Check(table.HasPending, "scenario 57: remap expectation is pending");
+
+        Entity rebuilt = em.Make(8411);
+        em.AddComponentData(rebuilt, new Game.Common.Created());
+        em.AddComponentData(rebuilt, new Game.Prefabs.PrefabRef { m_Prefab = prefab });
+        em.AddComponentData(rebuilt, new Game.Common.PseudoRandomSeed { m_Seed = 777 });
+        em.AddComponentData(rebuilt, new Game.Objects.Transform { m_Position = pos, m_Rotation = quaternion.identity });
+
+        var createdQuery = em.CreateEntityQuery(ComponentType.ReadOnly<Game.Common.Created>(), ComponentType.ReadOnly<Game.Prefabs.PrefabRef>());
+        int submitFrame = UnityEngine.Time.frameCount;
+        table.Observe(em, createdQuery, submitFrame + 1);
+        table.Observe(em, createdQuery, submitFrame + 4);
+        Check(!table.HasPending, "scenario 57: expectation consumed once rebuilt entity observed");
+        Check(table.Resolve(em, orig, prefab) == rebuilt, "scenario 57: Resolve returns rebuilt entity for deleted original");
+    }
+
+    // 58. GlobalUndo captures, detects mutation on, and restores Game.Net.Roundabout in-place.
+    private static void ScenarioGlobalUndoRoundaboutSync()
+    {
+        var em = new EntityManager();
+        Entity nodePrefab = em.Make(8501);
+        Entity node = em.Make(8510);
+        em.AddComponentData(node, new Game.Prefabs.PrefabRef { m_Prefab = nodePrefab });
+        em.AddComponentData(node, new Game.Net.Node { m_Position = new float3(0f, 0f, 0f), m_Rotation = quaternion.identity });
+        em.AddBuffer<Game.Net.ConnectedEdge>(node);
+
+        // Simulate upgrade tool adding a Roundabout component to existing node
+        Entity tempNode = em.Make(8511);
+        em.AddComponentData(tempNode, new Game.Tools.Temp { m_Original = node, m_Flags = Game.Tools.TempFlags.Modify | Game.Tools.TempFlags.Upgrade });
+        em.AddComponentData(tempNode, new Game.Net.Node { m_Position = new float3(0f, 0f, 0f), m_Rotation = quaternion.identity });
+
+        var toolSys = new Game.Tools.ToolSystem { activeTool = new Game.Tools.ToolBaseSystem { toolID = "Net Tool" }, applyMode = Game.Tools.ApplyMode.Apply };
+        var delUndo = new DeletionUndoManager();
+        var globalUndo = new GlobalUndoManager();
+        var tempQ = em.CreateEntityQuery(ComponentType.ReadOnly<Game.Tools.Temp>(), ComponentType.Exclude<Game.Common.Deleted>());
+        var zoneQ = em.CreateEntityQuery(ComponentType.ReadOnly<Game.Tools.Temp>(), ComponentType.ReadOnly<Game.Zones.Block>());
+        var brushQ = em.CreateEntityQuery(ComponentType.ReadOnly<Game.Tools.Temp>(), ComponentType.ReadOnly<Game.Tools.Brush>());
+        var createdQ = em.CreateEntityQuery(ComponentType.ReadOnly<Game.Common.Applied>(), ComponentType.ReadOnly<Game.Common.Created>());
+
+        UnityEngine.Time.frameCount += 5;
+        globalUndo.OnPreApply(em, toolSys, null, delUndo, tempQ, zoneQ, brushQ);
+        em.AddComponentData(node, new Game.Net.Roundabout { m_Radius = 12f });
+        em.DestroyEntity(tempNode);
+        globalUndo.OnPostApply(em, createdQ);
+        globalUndo.FlushOpenStroke();
+
+        Check(globalUndo.CanUndo(UndoAssetMask.All), "scenario 58: Roundabout upgrade recorded as undoable step");
+        Check(globalUndo.StartOrResumeUndo(UndoAssetMask.All, delUndo), "scenario 58: Roundabout undo starts");
+
+        var barrier = new Game.Tools.ToolOutputBarrier();
+        bool done = false;
+        for (int i = 0; i < 6 && !done; i++)
+        {
+            UnityEngine.Time.frameCount += 1;
+            globalUndo.TickReplay(em, barrier, null, null, null, null, delUndo, out done);
+        }
+        Check(done, "scenario 58: Roundabout undo completes");
+        bool removedRoundabout = false;
+        var cmds = barrier.CurrentBuffer?.Commands;
+        if (cmds != null)
+        {
+            for (int i = 0; i < cmds.Count; i++)
+            {
+                if (cmds[i].Kind == EntityCommandBuffer.Kind.RemoveComponent &&
+                    cmds[i].Entity == node && cmds[i].Type == typeof(Game.Net.Roundabout))
+                    removedRoundabout = true;
+            }
+        }
+        Check(removedRoundabout, "scenario 58: Roundabout component is removed in-place on undo");
+    }
 }

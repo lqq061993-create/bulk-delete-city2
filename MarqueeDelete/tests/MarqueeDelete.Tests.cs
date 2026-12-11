@@ -116,33 +116,42 @@ namespace MarqueeDelete.Tests
         private static void TestUndoBatchPolicy()
         {
             var p = new UndoBatchPolicy();
-            AssertEqual(4, p.SimpleLimit, "UndoBatch.InitialSimple");
-            AssertEqual(1, p.BuildingLimit, "UndoBatch.InitialBuilding");
+            AssertEqual(16, p.SimpleLimit, "UndoBatch.InitialSimple");
+            AssertEqual(2, p.BuildingLimit, "UndoBatch.InitialBuilding");
+            AssertEqual(1, p.NetworkLimit, "UndoBatch.InitialNetwork");
             for (int i = 0; i < 80; i++) { p.ObserveFrame(0.016); p.FinishBatch(0.1, true, false); }
-            AssertEqual(16, p.SimpleLimit, "UndoBatch.SimpleCap");
-            AssertEqual(4, p.NetworkLimit, "UndoBatch.NetworkCap");
-            p.ObserveFrame(0.08);
-            AssertEqual(2, p.Scale, "UndoBatch.SlowFrameBackoff");
+            AssertEqual(128, p.SimpleLimit, "UndoBatch.SimpleCap");
+            AssertEqual(24, p.NetworkLimit, "UndoBatch.NetworkCap");
+            AssertEqual(16, p.BuildingLimit, "UndoBatch.BuildingCap");
+            p.ObserveFrame(0.18);
+            AssertEqual(4, p.Scale, "UndoBatch.SlowFrameBackoff");
             p.FinishBatch(0.1, true, false);
             AssertEqual(2, p.FrameGap, "UndoBatch.SlowFrameGap");
-            p.FinishBatch(3, true, false);
-            AssertEqual(1, p.Scale, "UndoBatch.CpuBudgetBackoff");
+            p.FinishBatch(6.5, true, false);
+            AssertEqual(2, p.Scale, "UndoBatch.CpuBudgetBackoff");
             for (int i = 0; i < 20; i++) p.FinishBatch(0.1, true, true);
-            AssertEqual(1, p.Scale, "UndoBatch.WaitDoesNotAccelerate");
+            AssertEqual(2, p.Scale, "UndoBatch.WaitDoesNotAccelerate");
             p.ObserveFrame(double.NaN);
             p.ObserveFrame(double.PositiveInfinity);
-            AssertEqual(1, p.Scale, "UndoBatch.InvalidSampleIgnored");
-            for (int i = 0; i < 8; i++) { p.ObserveFrame(0.016); p.FinishBatch(0.1, true, false); }
-            AssertEqual(2, p.Scale, "UndoBatch.RecoversAfterBackoff");
+            AssertEqual(2, p.Scale, "UndoBatch.InvalidSampleIgnored");
+            for (int i = 0; i < 3; i++) { p.ObserveFrame(0.016); p.FinishBatch(0.1, true, false); }
+            AssertEqual(3, p.Scale, "UndoBatch.RecoversAfterBackoff");
             AssertEqual(1, p.FrameGap, "UndoBatch.RecoversFrameGap");
             for (int i = 0; i < 16; i++) p.FinishBatch(0.1, true, false);
-            p.ObserveFrame(0.08);
-            p.ObserveFrame(0.08);
-            AssertEqual(2, p.Scale, "UndoBatch.OncePerIntervalBackoff");
+            int beforeStall = p.Scale;
+            p.ObserveFrame(0.18);
+            p.ObserveFrame(0.18);
+            AssertEqual(Math.Max(1, beforeStall / 2), p.Scale, "UndoBatch.OncePerIntervalBackoff");
+            int afterStall = p.Scale;
             p.FinishBatch(0.1, false, false);
-            for (int i = 0; i < 8; i++) p.FinishBatch(0.1, false, false);
+            for (int i = 0; i < 6; i++) p.FinishBatch(0.1, false, false);
             AssertEqual(1, p.FrameGap, "UndoBatch.UnsaturatedGapRecovery");
-            AssertEqual(2, p.Scale, "UndoBatch.UnsaturatedDoesNotIncreaseScale");
+            AssertEqual(afterStall, p.Scale, "UndoBatch.UnsaturatedDoesNotIncreaseScale");
+
+            var large = new UndoBatchPolicy(64);
+            AssertEqual(4, large.Scale, "UndoBatch.LargeInitialScale");
+            AssertEqual(64, large.SimpleLimit, "UndoBatch.LargeInitialSimple");
+            AssertEqual(12, large.NetworkLimit, "UndoBatch.LargeInitialNetwork");
         }
 
         private static void TestAxisAlignedQuad()

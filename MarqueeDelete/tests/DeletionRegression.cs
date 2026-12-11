@@ -64,11 +64,11 @@ namespace Game.Vehicles { public struct Vehicle {} public struct OwnedVehicle { 
 namespace Game.Buildings { public struct Signature {} }
 namespace Game.Objects { public struct UniqueObject {} public struct UnderConstruction {} }
 namespace Game.Prefabs { public struct PrefabRef { public Entity m_Prefab; } }
-namespace Game.Net { public struct EdgeGeometry {} public struct SubReplacement {} public struct NetCustomColorVariation {} }
+namespace Game.Net { public struct EdgeGeometry {} public struct SubReplacement {} public struct NetCustomColorVariation {} public struct Roundabout {} }
 namespace Game.Areas { public struct SurfaceLayerData {} }
 namespace Game.Rendering { public struct MeshColorVariation {} }
 namespace Game.Common { public struct BatchesUpdated {} }
-namespace Game.Tools { public class ApplyObjectsSystem {} public class ApplyNetSystem {} public class ApplyAreasSystem {} public class ApplyZonesSystem {} public class ApplyBrushesSystem {} public struct Brush {} public struct Temp {} }
+namespace Game.Tools { public class ApplyObjectsSystem {} public class ApplyNetSystem {} public class ApplyAreasSystem {} public class ApplyZonesSystem {} public class ApplyBrushesSystem {} public class CourseSplitSystem {} public class ToolOutputSystem {} public struct Brush {} public struct Temp {} public struct Warning {} public struct Error {} }
 namespace Game.Zones { public struct Block {} public struct Cell {} }
 namespace Game.Simulation { public class TerrainSystem {} }
 
@@ -788,7 +788,7 @@ class DeletionRegression
             "An index outside the cache is a miss, not a reusable verdict");
 
         string undoSourceForVerdicts = ReadSource("DeletionUndo.cs");
-        string verdictStepBody = MethodBody(undoSourceForVerdicts, "public bool Step(EntityManager em, EntityCommandBuffer ecb, out bool completed)", 9000);
+        string verdictStepBody = MethodBody(undoSourceForVerdicts, "public bool Step(EntityManager em, EntityCommandBuffer ecb, out bool completed)", 15000);
         int prejudgeAt = verdictStepBody.IndexOf("EnsureNetVerdicts(em, snap)", StringComparison.Ordinal);
         int emitAt = verdictStepBody.IndexOf("case UndoOperationKind.Net:", StringComparison.Ordinal);
         Check(prejudgeAt >= 0 && emitAt >= 0 && prejudgeAt < emitAt,
@@ -1078,9 +1078,9 @@ class DeletionRegression
         string loadSource = MethodBody(ReadSource("Mod.cs"), "public void OnLoad(", 2200);
         var undoRegistration = System.Text.RegularExpressions.Regex.Match(loadSource,
             @"if \(CanSubmitDeletion && CanUndoRebuild\)\s*\{([^{}]+)\}");
-        foreach (string system in new[] { "MarqueeDeleteUndoSystem", "GlobalUndoPreApplySystem", "GlobalUndoPostApplySystem" })
+        foreach (string system in new[] { "MarqueeDeleteUndoSystem", "UndoTempGuardSystem", "UndoRemapObserveSystem", "GlobalUndoPreApplySystem", "GlobalUndoPostApplySystem" })
         {
-            string registration = "UpdateAt<" + system + ">";
+            string registration = "<" + system;
             Check(undoRegistration.Groups[1].Value.Contains(registration) && CountOccurrences(loadSource, registration) == 1,
                 system + " may only be created when the deletion and undo boundaries are verified");
         }
@@ -1088,7 +1088,9 @@ class DeletionRegression
               !undoRegistration.Groups[1].Value.Contains("UpdateAt<MarqueeDeleteToolSystem>") &&
               !undoRegistration.Groups[1].Value.Contains("UpdateAt<MarqueeDeleteUISystem>"),
             "The selection preview and its UI stay available without the undo systems");
-        Check(toolSource.Contains("length = i > 0 ? i : 1"),
+        Check(toolSource.Contains("BatchWindowPolicy.FitImpact(") &&
+              BatchWindowPolicy.FitImpact(new[] { 10, 10, 999 }, 0, 3, 512) == 2 &&
+              BatchWindowPolicy.FitImpact(new[] { 999, 10 }, 0, 2, 512) == 1,
             "Roots queued before an oversized facility still go first");
         Check(!MethodBody(toolSource, "private void FinishBatchObservation()").Contains("m_OversizedRoots.Clear()"),
             "Finishing one batch does not forget the oversized facilities of the whole task");
@@ -1285,32 +1287,35 @@ class DeletionRegression
             "Batch loop honours the skip-review direct-delete option while preserving protected-object checks");
         Check(MethodBody(toolSource, "private void SetPending(", 1700).Contains("ClearNonAlertFinishedNotice()"),
             "Entering a new pending selection clears stale non-alert undo finished notices");
-        string tickUndoBody = MethodBody(toolSource, "public void TickUndo(", 1600);
-        Check(tickUndoBody.Contains("m_UndoRefreshDelayFrames") && tickUndoBody.Contains("FlushUndoConnectionRefresh("),
+        string tickUndoBody = MethodBody(toolSource, "public void TickUndo(ToolOutputBarrier barrier, bool allowTempBuildingMode", 2000);
+        string refreshSource = ReadSource("UndoConnectionRefresh.cs");
+        Check(tickUndoBody.Contains("m_UndoRefresh?.Advance(barrier)") &&
+              refreshSource.Contains("FlushUndoConnectionRefresh("),
             "TickUndo drives post-restore connection refresh every frame even when MarqueeDelete tool is inactive");
-        string flushBody = MethodBody(toolSource, "private void FlushUndoConnectionRefresh(", 27000);
-        string markBldBody = MethodBody(toolSource, "private void MarkBuildingGraphUpdated(", 4500);
-        string refreshStreetsBody = MethodBody(toolSource, "private int MarkAdjacentStandaloneStreetsUpdated(", 12000);
+        string flushBody = MethodBody(refreshSource, "internal void FlushUndoConnectionRefresh(", 27000);
+        string markBldBody = MethodBody(refreshSource, "internal void MarkBuildingExternalHookup(", 4500);
+        string refreshStreetsBody = MethodBody(refreshSource, "private int MarkAdjacentStandaloneStreetsUpdated(", 12000);
         Check(flushBody.Contains("MarkAdjacentStandaloneStreetsUpdated(") &&
+              flushBody.Contains("WireLocalConnectNodesIntoEdges(") &&
               !toolSource.Contains("AppendToBuffer<Game.Net.ConnectedNode>") &&
               markBldBody.Contains("!IsOwnedInternalNet(subNet)") &&
-              refreshStreetsBody.Contains("UndoRefreshLogic.IsLocalConnectMatch("),
+              refreshStreetsBody.Contains("UndoRefreshLogic.IsRestoredBuildingRoadCandidate("),
             "FlushUndoConnectionRefresh marks adjacent external streets and LocalConnect SubNet nodes Updated without mutating ConnectedNode or internal SubNet edges");
-        Check(flushBody.Contains("MatchSubmittedUndoNets(edge, c, roadBounds,") &&
-              flushBody.Contains("restoredRoadCurves.Add(new RestoredRoadCurve { Curve = c, Bounds = roadBounds });") &&
-              flushBody.Contains("matchedRestored || matchedRoadNeighbor") &&
+        Check(flushBody.Contains("restoredRoadCurves.Add(new RestoredRoadCurve { Curve = bezier, Bounds = edgeBounds });") &&
+              flushBody.Contains("!matchedRestored && !matchedRoadNeighbor") &&
               flushBody.Contains("m_UndoObservationPassesRemaining") &&
               flushBody.Contains("target.ExpectsRoad(EntityManager)"),
             "Observed undo road segments reconnect adjacent buildings, and missing required roads keep their follow-up");
-        string accessRefreshBody = MethodBody(toolSource, "private bool RefreshRestoredBuildingAccess(", 2600);
-        Check(tickUndoBody.Contains("RefreshRestoredBuildingAccess(barrier)") &&
+        string accessRefreshBody = MethodBody(refreshSource, "internal bool RefreshRestoredBuildingAccess(", 6500);
+        Check(refreshSource.Contains("RefreshRestoredBuildingAccess(barrier)") &&
               flushBody.Contains("m_UndoAccessRefreshBuildings[entity]") &&
-              accessRefreshBody.Contains("MarkBuildingSpawnLocationsUpdated(ecb, marked, building)") &&
+              accessRefreshBody.Contains("MarkRecursiveSpawnLocationsUpdated(") &&
               !accessRefreshBody.Contains("ConnectedNode"),
             "Restored buildings and vehicle spawns receive a separate update after street refresh");
-        string preloadBody = MethodBody(toolSource, "protected override void OnGamePreload(", 1200);
-        Check(preloadBody.Contains("m_UndoRefreshDelayFrames = 0;") && preloadBody.Contains("m_UndoRefreshBuildingTargets.Clear()") &&
-              preloadBody.Contains("m_UndoRefreshNets.Clear()"),
+        string preloadBody = MethodBody(toolSource, "protected override void OnGamePreload(", 1500);
+        Check(preloadBody.Contains("m_UndoRefresh?.Reset();") &&
+              refreshSource.Contains("m_UndoRefreshBuildingTargets.Clear()") &&
+              refreshSource.Contains("m_UndoRefreshNets.Clear()"),
             "OnGamePreload clears pending post-restore connection refresh state across save loads");
         string logPathBody = MethodBody(toolSource, "private static string[] GetLogCandidatePaths(", 1200);
         Check(logPathBody.Contains("MarqueeDelete.status.log") && MethodBody(toolSource, "internal static void AppendStatusLine(", 2000).Contains("MaxStatusLogBytes"),
@@ -1319,7 +1324,7 @@ class DeletionRegression
         // --- Prefab-driven building SubNet rebuild guards ---
         Check(!undoSource.Contains("CoursePosFlags.DisableMerge"),
             "Owned building SubNets never set CoursePosFlags.DisableMerge");
-        string emitPrefabBody = MethodBody(undoSource, "private static void EmitPrefabSubNets(", 12000);
+        string emitPrefabBody = MethodBody(undoSource, "private static void EmitPrefabSubNets(", 14000);
         Check(emitPrefabBody.Contains("NetUtils.ShouldInvert(") &&
               emitPrefabBody.Contains("NetUtils.FixInvertedUpgradeTrafficHandedness(") &&
               emitPrefabBody.Contains("NetUtils.FlipUpgradeTrafficHandedness(") &&
@@ -1328,22 +1333,25 @@ class DeletionRegression
               emitPrefabBody.Contains("WaterUtils.SampleHeight(") &&
               emitPrefabBody.Contains("m_Elevation = float2.zero"),
             "EmitPrefabSubNets matches vanilla ObjectToolBaseSystem UpdateSubNets + CreateSubNet + NetUtils.GetSubNet");
-        string fullStepBody = MethodBody(undoSource, "public bool Step(", 13000);
+        string fullStepBody = MethodBody(undoSource, "public bool Step(", 24000);
         Check(fullStepBody.Contains("AddCPUHeightReader(default(JobHandle))") &&
               fullStepBody.Contains("AddSurfaceReader(default(JobHandle))") &&
               fullStepBody.Contains("UndoOperationKind.SubObjectUnit"),
             "Step releases lazily acquired terrain/water readers in finally and handles atomic SubObjectUnit");
-        string undoSysBody = MethodBody(undoSource, "public sealed class MarqueeDeleteUndoSystem", 2500);
+        string undoSysBody = MethodBody(undoSource, "public sealed class MarqueeDeleteUndoSystem", 7000);
         Check(undoSysBody.Contains("m_OrphanedCarrierQuery") &&
               undoSysBody.Contains("m_PendingCarrierCleanupFrames") && undoSysBody.Contains("ComponentType.ReadOnly<UndoRestoreCarrier>()") &&
-              undoSysBody.Contains("CreationFlags.Permanent"),
-            "MarqueeDeleteUndoSystem cleans up orphaned permanent CourseSplitSystem carriers");
-        string fullTickUndoBody = MethodBody(toolSource, "public void TickUndo(", 3000);
+              undoSysBody.Contains("CreationFlags.Permanent") &&
+              undoSysBody.Contains("CompletePendingTempBuildingApply") &&
+              undoSysBody.Contains("IsSuppressingGlobalCapture"),
+            "MarqueeDeleteUndoSystem cleans up orphaned permanent carriers, promotes whole-building Temp batches, and suppresses GlobalUndo self-capture");
+        string fullTickUndoBody = MethodBody(toolSource, "public void TickUndo(ToolOutputBarrier barrier, bool allowTempBuildingMode", 3000);
         string globalUndoSource = ReadSource("GlobalUndo.cs");
         Check(fullTickUndoBody.Contains("CityConfigurationSystem") &&
               fullTickUndoBody.Contains("isLeftHandTraffic") &&
-              globalUndoSource.Contains("deletionUndo.Step(em, barrier.CreateCommandBuffer(), terrainSystem, waterSystem, isLeftHandTraffic, out bool delCompleted)"),
-            "Terrain, water, and LHT context is threaded from MarqueeDeleteToolSystem through GlobalUndo into DeletionUndo.Step");
+              globalUndoSource.Contains("deletionUndo.Step(em, barrier.CreateCommandBuffer(), terrainSystem, waterSystem, isLeftHandTraffic, out bool delCompleted)") &&
+              globalUndoSource.Contains("IsSuppressingGlobalCapture"),
+            "Terrain, water, LHT context and GlobalUndo capture suppression are wired end-to-end");
 
         // --- Owned Area deletion refreshes parent without deleting parent ---
         var areaEm = new EntityManager();
@@ -1454,13 +1462,32 @@ class DeletionRegression
         TestRegeneratedRoadObjects();
         TestRegeneratedBuildingSubObjects();
 
-        string fullRefreshStreetsBody = MethodBody(toolSource, "private int MarkAdjacentStandaloneStreetsUpdated(", 14500);
-        string fullAccessRefreshBody = MethodBody(toolSource, "private bool RefreshRestoredBuildingAccess(", 3200);
+        string fullRefreshStreetsBody = MethodBody(refreshSource, "private int MarkAdjacentStandaloneStreetsUpdated(", 14500);
+        string fullAccessRefreshBody = MethodBody(refreshSource, "internal bool RefreshRestoredBuildingAccess(", 6500);
         Check(fullAccessRefreshBody.Contains("MarkBuildingInternalSubNetEdgesUpdated(") &&
-              fullAccessRefreshBody.Contains("TryReconnectWarnedBuildingLocalConnects(") &&
+              refreshSource.Contains("HealSingleBuildingIsolated(") &&
               !markBldBody.Contains("HasComponent<Game.Buildings.Building>(subObj)") &&
               fullRefreshStreetsBody.Contains("UndoRefreshLogic.IsRestoredBuildingPathwayCandidate("),
-            "Two-phase post-undo refresh updates owned internal SubNet edges in a node-free pass, traverses sub-buildings, and includes pedestrian pathways");
+            "Three-stage post-undo refresh updates owned internal SubNet edges in a node-free pass, traverses sub-buildings, includes pedestrian pathways, and self-heals warned buildings in isolation");
+
+        // --- v2.8.0 deletion completeness & batch impact policy guards ---
+        Check(BatchWindowPolicy.FitImpact(new[] { 100, 200, 300 }, 0, 3, 512) == 2 &&
+              BatchWindowPolicy.FitImpact(new[] { 900, 10 }, 0, 2, 512) == 1 &&
+              BatchWindowPolicy.FitImpact(new[] { 10, 20, 30 }, 1, 2, 512) == 2,
+            "BatchWindowPolicy.FitImpact fits roots by impact budget while always admitting at least one root");
+        Check(toolSource.Contains("m_SubmittedEntities") &&
+              toolSource.Contains("KeepUnsubmittedTargets(") &&
+              toolSource.Contains("SubmitReadyBatches(") &&
+              toolSource.Contains("BatchWindowPolicy.FitImpact("),
+            "MarqueeDeleteToolSystem deduplicates submitted entities and preserves unsubmitted targets across batches");
+        Check(selectionSource.Contains("IsLiveParent(") &&
+              selectionSource.Contains("HasSelectionOwner(") &&
+              selectionSource.Contains("approvedEdge"),
+            "Selection allows orphaned dead-owner nets and keeps regenerated approved edges during batch revalidation");
+        Check(ReadSource("Mod.cs").Contains("UpdateBefore<MarqueeDeleteUndoSystem, Game.Tools.ToolOutputSystem>") &&
+              ReadSource("Mod.cs").Contains("UpdateBefore<UndoTempGuardSystem, Game.Tools.CourseSplitSystem>") &&
+              ReadSource("Mod.cs").Contains("UpdateAt<UndoRemapObserveSystem>"),
+            "Mod.OnLoad registers Temp-Apply guard, tool-output ordering, and remap observer");
 
         Console.WriteLine($"Deletion regression: {checks} passed (offline stand-ins; in-game playback still requires validation).");
     }

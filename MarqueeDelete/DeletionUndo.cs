@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Reflection;
 using Colossal.Mathematics;
 using Game;
 using Game.Areas;
@@ -14,6 +15,7 @@ using Game.Rendering;
 using Game.Simulation;
 using Game.Tools;
 using Game.Vehicles;
+using Unity.Collections;
 using Unity.Entities;
 using Unity.Jobs;
 using Unity.Mathematics;
@@ -30,15 +32,36 @@ namespace MarqueeDelete
 
     public sealed class MarqueeDeleteUndoSystem : GameSystemBase
     {
+        private static readonly MethodInfo s_ApplyModeSetter =
+            typeof(ToolBaseSystem).GetProperty("applyMode", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?.GetSetMethod(nonPublic: true);
+
         private MarqueeDeleteToolSystem m_ToolSystem;
+        private ToolSystem m_ToolSystemManager;
         private ToolOutputBarrier m_OutputBarrier;
         private EntityQuery m_OrphanedCarrierQuery;
+        private EntityQuery m_TempCarriers;
+        private EntityQuery m_TempEntities;
+        private EntityQuery m_WarningTemps;
+        private EntityQuery m_ErrorTemps;
         private int m_PendingCarrierCleanupFrames;
+        private bool m_TempCyclePendingApply;
+        private int m_TempEmitFrame = -1;
+        private int m_TempApplyFrame = -1;
+        private bool m_TempRequireToolRefresh;
+
+        internal bool IsTempGuardActiveForFrame(int frame) => m_TempEmitFrame == frame || m_TempApplyFrame == frame;
+
+        internal bool IsSuppressingGlobalCapture =>
+            m_TempCyclePendingApply ||
+            m_TempEmitFrame == UnityEngine.Time.frameCount ||
+            m_TempApplyFrame == UnityEngine.Time.frameCount ||
+            (m_ToolSystem != null && (m_ToolSystem.HasActiveUndo || m_ToolSystem.HasPendingUndoRemaps));
 
         protected override void OnCreate()
         {
             base.OnCreate();
             m_ToolSystem = World.GetOrCreateSystemManaged<MarqueeDeleteToolSystem>();
+            m_ToolSystemManager = World.GetOrCreateSystemManaged<ToolSystem>();
             m_OutputBarrier = World.GetOrCreateSystemManaged<ToolOutputBarrier>();
             m_OrphanedCarrierQuery = GetEntityQuery(new EntityQueryDesc
             {
@@ -50,6 +73,35 @@ namespace MarqueeDelete
                     ComponentType.ReadOnly<Temp>(),
                 },
             });
+            m_TempCarriers = GetEntityQuery(new EntityQueryDesc
+            {
+                All = new[] { ComponentType.ReadOnly<UndoRestoreCarrier>(), ComponentType.ReadOnly<CreationDefinition>() },
+                None = new[] { ComponentType.ReadOnly<Deleted>() },
+            });
+            m_TempEntities = GetEntityQuery(new EntityQueryDesc
+            {
+                All = new[] { ComponentType.ReadWrite<Temp>() },
+                None = new[] { ComponentType.ReadOnly<Deleted>() },
+            });
+            m_WarningTemps = GetEntityQuery(new EntityQueryDesc
+            {
+                All = new[] { ComponentType.ReadOnly<Temp>(), ComponentType.ReadOnly<Warning>() },
+                None = new[] { ComponentType.ReadOnly<Deleted>() },
+            });
+            m_ErrorTemps = GetEntityQuery(new EntityQueryDesc
+            {
+                All = new[] { ComponentType.ReadOnly<Temp>(), ComponentType.ReadOnly<Error>() },
+                None = new[] { ComponentType.ReadOnly<Deleted>() },
+            });
+        }
+
+        internal void ResetTempState()
+        {
+            m_TempCyclePendingApply = false;
+            m_TempEmitFrame = -1;
+            m_TempApplyFrame = -1;
+            m_TempRequireToolRefresh = false;
+            m_PendingCarrierCleanupFrames = 0;
         }
 
         protected override void OnUpdate()
@@ -59,17 +111,45 @@ namespace MarqueeDelete
                 return;
             }
 
+            if (!Mod.RuntimeActive)
+            {
+                ResetTempState();
+                m_ToolSystem.TickUndo(m_OutputBarrier, allowTempBuildingMode: false, out _);
+                return;
+            }
+
+            int frame = UnityEngine.Time.frameCount;
+            if (m_TempCyclePendingApply)
+            {
+                CompletePendingTempBuildingApply(frame);
+                return;
+            }
+
             Dependency.Complete();
             bool hadActive = m_ToolSystem.HasActiveUndo;
-            m_ToolSystem.TickUndo(m_OutputBarrier);
+            ToolBaseSystem activeTool = m_ToolSystemManager?.activeTool;
+            bool allowTempBuildingMode = s_ApplyModeSetter != null && activeTool != null;
+            m_ToolSystem.TickUndo(m_OutputBarrier, allowTempBuildingMode, out bool tempBuildingEmitted);
+            if (tempBuildingEmitted)
+            {
+                m_TempCyclePendingApply = true;
+                m_TempEmitFrame = frame;
+                TrySetToolApplyMode(activeTool, ApplyMode.Clear);
+            }
+
             bool hasActive = m_ToolSystem.HasActiveUndo;
+            if (!hasActive && !m_TempCyclePendingApply && m_TempRequireToolRefresh)
+            {
+                m_TempRequireToolRefresh = false;
+                m_ToolSystemManager?.RequireFullUpdate();
+            }
 
             if (hadActive || hasActive)
             {
                 m_PendingCarrierCleanupFrames = 4;
             }
 
-            if (m_PendingCarrierCleanupFrames > 0)
+            if (m_PendingCarrierCleanupFrames > 0 && !m_TempCyclePendingApply)
             {
                 if (!hasActive)
                 {
@@ -78,7 +158,7 @@ namespace MarqueeDelete
 
                 if (!m_OrphanedCarrierQuery.IsEmptyIgnoreFilter)
                 {
-                    using (var entities = m_OrphanedCarrierQuery.ToEntityArray(Unity.Collections.Allocator.Temp))
+                    using (var entities = m_OrphanedCarrierQuery.ToEntityArray(Allocator.Temp))
                     {
                         EntityCommandBuffer ecb = default;
                         bool hasEcb = false;
@@ -103,6 +183,78 @@ namespace MarqueeDelete
                 }
             }
         }
+
+        private void CompletePendingTempBuildingApply(int frame)
+        {
+            Dependency.Complete();
+            m_TempCyclePendingApply = false;
+            m_TempApplyFrame = frame;
+
+            // Zero Temp cost & value so ToolApplySystem deducts $0 and does not credit/penalize PlayerMoney.
+            if (!m_TempEntities.IsEmptyIgnoreFilter)
+            {
+                using (NativeArray<Entity> temps = m_TempEntities.ToEntityArray(Allocator.Temp))
+                {
+                    for (int i = 0; i < temps.Length; i++)
+                    {
+                        Entity e = temps[i];
+                        Temp t = EntityManager.GetComponentData<Temp>(e);
+                        if (t.m_Cost != 0 || t.m_Value != 0)
+                        {
+                            t.m_Cost = 0;
+                            t.m_Value = 0;
+                            EntityManager.SetComponentData(e, t);
+                        }
+                    }
+                }
+            }
+
+            // Strip Warning & Error directly before ToolOutputSystem runs ApplyTool so ToolApplySystem
+            // never deletes warning-tagged Temp entities during promotion.
+            if (!m_WarningTemps.IsEmptyIgnoreFilter)
+            {
+                EntityManager.RemoveComponent<Warning>(m_WarningTemps);
+            }
+            if (!m_ErrorTemps.IsEmptyIgnoreFilter)
+            {
+                EntityManager.RemoveComponent<Error>(m_ErrorTemps);
+            }
+
+            // Clean up Frame F's UndoRestoreCarrier CreationDefinitions safely via Deleted and strip Updated.
+            if (!m_TempCarriers.IsEmptyIgnoreFilter)
+            {
+                EntityManager.RemoveComponent<Updated>(m_TempCarriers);
+                EntityManager.AddComponent<Deleted>(m_TempCarriers);
+            }
+
+            ToolBaseSystem activeTool = m_ToolSystemManager?.activeTool;
+            if (!m_TempEntities.IsEmptyIgnoreFilter && activeTool != null && TrySetToolApplyMode(activeTool, ApplyMode.Apply))
+            {
+                m_TempRequireToolRefresh = true;
+                return;
+            }
+
+            if (activeTool != null)
+            {
+                TrySetToolApplyMode(activeTool, ApplyMode.Clear);
+            }
+            MarqueeDeleteToolSystem.AppendStatusLine($"[State: undo-temp-apply-skipped, Frame: {frame}, HasTemps: {!m_TempEntities.IsEmptyIgnoreFilter}, HasTool: {activeTool != null}]");
+        }
+
+        private static bool TrySetToolApplyMode(ToolBaseSystem tool, ApplyMode mode)
+        {
+            if (tool == null || s_ApplyModeSetter == null) return false;
+            try
+            {
+                s_ApplyModeSetter.Invoke(tool, new object[] { mode });
+                return true;
+            }
+            catch (Exception ex)
+            {
+                MarqueeDeleteToolSystem.AppendStatusLine($"[State: undo-temp-applymode-error, Mode: {mode}, Error: {ex.GetType().Name}]");
+                return false;
+            }
+        }
     }
 
     internal readonly struct UndoBuildingRefreshTarget
@@ -112,14 +264,29 @@ namespace MarqueeDelete
         public readonly quaternion Rotation;
         public readonly string OperationId;
         public readonly Entity OriginalRoadEdge;
+        public readonly bool RestoredViaTempApply;
 
-        public UndoBuildingRefreshTarget(Entity prefab, float3 position, quaternion rotation, string operationId, Entity originalRoadEdge)
+        public UndoBuildingRefreshTarget(
+            Entity prefab,
+            float3 position,
+            quaternion rotation,
+            string operationId,
+            Entity originalRoadEdge,
+            bool restoredViaTempApply = false)
         {
             Prefab = prefab;
             Position = position;
             Rotation = rotation;
             OperationId = operationId;
             OriginalRoadEdge = originalRoadEdge;
+            RestoredViaTempApply = restoredViaTempApply;
+        }
+
+        public bool Matches(Entity prefab, float3 position, quaternion rotation)
+        {
+            return prefab == Prefab &&
+                   math.distancesq(position, Position) <= 0.25f &&
+                   math.abs(math.dot(rotation.value, Rotation.value)) >= 0.99f;
         }
 
         public bool ExpectsRoad(EntityManager em)
@@ -229,6 +396,7 @@ namespace MarqueeDelete
 
         private struct UndoNetRecord
         {
+            public Entity Original;
             public Entity Prefab;
             public Entity StartNode;
             public Entity EndNode;
@@ -273,6 +441,7 @@ namespace MarqueeDelete
 
         private struct UndoAreaRecord
         {
+            public Entity Original;
             public Entity Prefab;
             public Game.Areas.Node[] Nodes;
             public bool HasSurfaceLayer;
@@ -300,6 +469,7 @@ namespace MarqueeDelete
 
         private struct UndoBuildingRecord
         {
+            public Entity Original;
             public Entity Prefab;
             public float3 Position;
             public quaternion Rotation;
@@ -322,6 +492,7 @@ namespace MarqueeDelete
 
         private struct UndoObjectRecord
         {
+            public Entity Original;
             public Entity Prefab;
             public SelectionCategory Category;
             public float3 Position;
@@ -522,6 +693,18 @@ namespace MarqueeDelete
             }
         }
 
+        internal EntityRemapTable Remaps { get; set; }
+        internal bool UseTempModeForBuildingUnits { get; set; }
+        internal bool EnableSpatialBuildingBatching { get; set; }
+        private bool m_TempBuildingEmittedThisStep;
+
+        internal bool ConsumeTempBuildingEmitted()
+        {
+            if (!m_TempBuildingEmittedThisStep) return false;
+            m_TempBuildingEmittedThisStep = false;
+            return true;
+        }
+
         internal int FrozenCaptureRootsForTest => m_FrozenBatchCapture?.Roots.Count ?? 0;
         internal int FrozenCaptureWeightForTest => m_FrozenBatchCapture?.FrozenTotalWeight ?? 0;
         private int m_NextAllowedFrame;
@@ -543,6 +726,8 @@ namespace MarqueeDelete
         {
             public Entity Entity;
             public float3 Position;
+            public Layer ConnectLayers;
+            public bool HasNetData;
         }
 
         private struct LivePrefabPosEntry
@@ -587,9 +772,11 @@ namespace MarqueeDelete
         {
             public Entity Prefab;
             public float3 Position;
+            public bool IsBuilding;
         }
 
         private readonly List<PreExistingOwner> m_PreExistingOwners = new List<PreExistingOwner>();
+        private readonly Dictionary<long, List<int>> m_PreExistingOwnerGrid = new Dictionary<long, List<int>>();
         private bool m_NeedPreExistingSnapshot;
         private int m_AmbiguousOwners;
         private int m_ConnectivitySkips;
@@ -668,6 +855,7 @@ namespace MarqueeDelete
             m_Tracker.FailActive("UndoStopped");
             m_FrozenBatchCapture = null;
             m_WaitingOperation = null;
+            m_TempBuildingEmittedThisStep = false;
             m_OwnerWaitStarted = -1;
             InvalidateLiveSpatialCaches();
             m_ResolvedOwners.Clear();
@@ -676,6 +864,7 @@ namespace MarqueeDelete
             m_OwnerIndex.Clear();
             m_OwnerIndexFrame = -1;
             m_PreExistingOwners.Clear();
+            m_PreExistingOwnerGrid.Clear();
             m_NeedPreExistingSnapshot = false;
             return true;
         }
@@ -695,9 +884,11 @@ namespace MarqueeDelete
             m_OwnerIndex.Clear();
             m_OwnerIndexFrame = -1;
             m_WaitingOperation = null;
+            m_TempBuildingEmittedThisStep = false;
             m_NextAllowedFrame = 0;
             m_LastStepFrame = -1;
             m_PreExistingOwners.Clear();
+            m_PreExistingOwnerGrid.Clear();
             m_NeedPreExistingSnapshot = false;
         }
 
@@ -1300,9 +1491,11 @@ namespace MarqueeDelete
             m_OwnerIndex.Clear();
             m_OwnerIndexFrame = -1;
             m_WaitingOperation = null;
-            m_BatchPolicy = new UndoBatchPolicy();
+            m_TempBuildingEmittedThisStep = false;
+            m_BatchPolicy = new UndoBatchPolicy(snap.TotalCount);
             m_OwnerPrefabs.Clear();
             m_PreExistingOwners.Clear();
+            m_PreExistingOwnerGrid.Clear();
             m_NeedPreExistingSnapshot = true;
             m_AmbiguousOwners = 0;
             m_ConnectivitySkips = 0;
@@ -1368,9 +1561,11 @@ namespace MarqueeDelete
             m_OwnerIndex.Clear();
             m_OwnerIndexFrame = -1;
             m_WaitingOperation = null;
-            m_BatchPolicy = new UndoBatchPolicy();
+            m_TempBuildingEmittedThisStep = false;
+            m_BatchPolicy = new UndoBatchPolicy(snap.TotalCount);
             m_OwnerPrefabs.Clear();
             m_PreExistingOwners.Clear();
+            m_PreExistingOwnerGrid.Clear();
             m_NeedPreExistingSnapshot = true;
             m_AmbiguousOwners = 0;
             m_ConnectivitySkips = 0;
@@ -1440,6 +1635,7 @@ namespace MarqueeDelete
             out bool completed)
         {
             completed = false;
+            m_TempBuildingEmittedThisStep = false;
             if (!IsInProgress) return false;
             int frame = UnityEngine.Time.frameCount;
             if (frame != m_LastObservedFrame)
@@ -1473,7 +1669,12 @@ namespace MarqueeDelete
             EnsureNetVerdicts(em, snap);
             double budget = StepTimeBudgetMs * Stopwatch.Frequency / 1000.0;
             int attempted = 0, buildings = 0, networks = 0;
-            bool waiting = false, saturated = false, emittedBuildingWithSubNets = false, hitBoundary = false;
+            bool waiting = false, saturated = false, hitBoundary = false;
+            const float SubNetBuildingIsolationRadiusSq = 48f * 48f;
+            List<float3> emittedSubNetBuildingPositions = null;
+            bool allowSpatialTempBatch = UseTempModeForBuildingUnits && EnableSpatialBuildingBatching &&
+                                         snap.Buildings.Count >= SpatialBuildingBatcher.MinBatchBuildingCount;
+            List<SpatialBuildingBatcher.SpatialBuildingSlot> tempBuildingBatch = null;
             var env = new PrefabSubNetEnv
             {
                 TerrainSystem = terrainSystem,
@@ -1502,10 +1703,70 @@ namespace MarqueeDelete
                     }
                     bool buildingRequest = op.Kind == UndoOperationKind.Building || op.Kind == UndoOperationKind.Upgrade || op.Kind == UndoOperationKind.BuildingUnit || op.Kind == UndoOperationKind.SubObjectUnit;
                     bool networkRequest = op.Kind == UndoOperationKind.Net || op.Kind == UndoOperationKind.Area;
-                    if (emittedBuildingWithSubNets ||
+
+                    // Keep adjacent buildings with SubNets (<=48m XZ) in separate frames so their LocalConnect
+                    // nodes never cross-wire, while allowing distant buildings (>48m) to batch in the same frame.
+                    bool nearEmittedSubNetBuilding = false;
+                    if (emittedSubNetBuildingPositions != null &&
+                        (op.Kind == UndoOperationKind.BuildingUnit || op.Kind == UndoOperationKind.SubObjectUnit))
+                    {
+                        float3 candidatePos = op.Kind == UndoOperationKind.BuildingUnit
+                            ? op.Building.Position
+                            : op.SubObjectSubs.OwnerDef.m_Position;
+                        for (int p = 0; p < emittedSubNetBuildingPositions.Count; p++)
+                        {
+                            float dx = candidatePos.x - emittedSubNetBuildingPositions[p].x;
+                            float dz = candidatePos.z - emittedSubNetBuildingPositions[p].z;
+                            if (dx * dx + dz * dz <= SubNetBuildingIsolationRadiusSq)
+                            {
+                                nearEmittedSubNetBuilding = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    bool tempBuildingRequest = UseTempModeForBuildingUnits && op.Kind == UndoOperationKind.BuildingUnit;
+                    if (m_TempBuildingEmittedThisStep && !tempBuildingRequest)
+                    {
+                        // Never mix non-BuildingUnit ops into an active Temp building wave.
+                        m_WaitingOperation = op;
+                        m_OwnerWaitStarted = -1;
+                        saturated = true;
+                        break;
+                    }
+                    if (tempBuildingRequest && attempted > 0)
+                    {
+                        if (!allowSpatialTempBatch || tempBuildingBatch == null)
+                        {
+                            // Give each whole-building Temp -> ApplyTool cycle its own clean frame so
+                            // unrelated roads/areas/other buildings never mix into the Temp batch.
+                            m_WaitingOperation = op;
+                            m_OwnerWaitStarted = -1;
+                            saturated = true;
+                            break;
+                        }
+
+                        var candidateSlot = new SpatialBuildingBatcher.SpatialBuildingSlot
+                        {
+                            Position = op.Building.Position,
+                            OriginalRoadEdge = op.Building.OriginalRoadEdge,
+                        };
+                        if (!SpatialBuildingBatcher.CanJoinCurrentTempBatch(tempBuildingBatch, in candidateSlot))
+                        {
+                            m_WaitingOperation = op;
+                            m_OwnerWaitStarted = -1;
+                            saturated = true;
+                            break;
+                        }
+                    }
+
+                    int effectiveBuildingLimit = allowSpatialTempBatch
+                        ? Math.Max(m_BatchPolicy.BuildingLimit, SpatialBuildingBatcher.MaxSpatialBuildingsPerTempCycle)
+                        : m_BatchPolicy.BuildingLimit;
+                    if (nearEmittedSubNetBuilding ||
                         attempted >= m_BatchPolicy.SimpleLimit ||
                         (attempted > 0 && Stopwatch.GetTimestamp() - started >= budget) ||
-                        (buildingRequest && buildings >= m_BatchPolicy.BuildingLimit) ||
+                        (buildingRequest && buildings >= effectiveBuildingLimit) ||
                         (networkRequest && networks >= m_BatchPolicy.NetworkLimit))
                     {
                         m_WaitingOperation = op;
@@ -1555,7 +1816,11 @@ namespace MarqueeDelete
                         else
                         {
                             valid = EmitSubObjectUnit(em, ecb, snap, op.SubObjectSubs, owner, ref env, out bool subEmittedSubNets);
-                            if (subEmittedSubNets) emittedBuildingWithSubNets = true;
+                            if (subEmittedSubNets)
+                            {
+                                emittedSubNetBuildingPositions ??= new List<float3>(4);
+                                emittedSubNetBuildingPositions.Add(op.SubObjectSubs.OwnerDef.m_Position);
+                            }
                         }
                     }
                     else if (ownerValid) switch (op.Kind)
@@ -1583,7 +1848,10 @@ namespace MarqueeDelete
                                         });
                                         snap.EmittedNetIndices.Add(op.NetIndex);
                                         if (!op.Net.IsNodeOnly)
+                                        {
                                             snap.SubmittedNets.Add(new UndoNetRefreshTarget(op.Net.Prefab, submitted.m_Curve));
+                                            Remaps?.ExpectNet(op.Net.Original, op.Net.Prefab, op.Net.Seed, submitted.m_Curve);
+                                        }
                                     }
                                 }
                                 else
@@ -1592,14 +1860,49 @@ namespace MarqueeDelete
                                 }
                             }
                             break;
-                        case UndoOperationKind.Area: valid = ValidPrefab<Game.Prefabs.AreaData>(em, op.Area.Prefab) && op.Area.Nodes != null && op.Area.Nodes.Length >= 3; if (valid) EmitAreaRecord(em, ecb, op.Area, op.HasOwner, owner); break;
-                        case UndoOperationKind.Building: valid = ValidObject(em, op.Building.Prefab, op.Building.Position, op.Building.Rotation) && !OccupiedBeforeRestore(op.Building.Prefab, op.Building.Position); if (valid) EmitBuildingRoot(em, ecb, snap, op.Building); break;
-                        case UndoOperationKind.Upgrade: valid = ValidObject(em, op.Upgrade.Prefab, op.Upgrade.Position, op.Upgrade.Rotation); if (valid) EmitUpgrade(em, ecb, op.Upgrade, owner); break;
-                        case UndoOperationKind.Object: valid = ValidObject(em, op.Object.Prefab, op.Object.Position, op.Object.Rotation); if (valid) EmitObjectRecord(em, ecb, op.Object); break;
+                        case UndoOperationKind.Area:
+                            valid = ValidPrefab<Game.Prefabs.AreaData>(em, op.Area.Prefab) &&
+                                    EmitAreaRecord(em, ecb, op.Area, op.HasOwner, owner);
+                            if (valid && !op.HasOwner && op.Area.LiveOwner == Entity.Null && op.Area.Original != Entity.Null &&
+                                op.Area.Nodes != null && op.Area.Nodes.Length > 0)
+                            {
+                                Remaps?.ExpectArea(op.Area.Original, op.Area.Prefab, op.Area.Seed, op.Area.Nodes[0].m_Position);
+                            }
+                            break;
+                        case UndoOperationKind.Building:
+                            valid = ValidObject(em, op.Building.Prefab, op.Building.Position, op.Building.Rotation) &&
+                                    !OccupiedBeforeRestore(op.Building.Prefab, op.Building.Position) &&
+                                    EmitBuildingRoot(em, ecb, snap, op.Building);
+                            break;
+                        case UndoOperationKind.Upgrade:
+                            valid = ValidObject(em, op.Upgrade.Prefab, op.Upgrade.Position, op.Upgrade.Rotation);
+                            if (valid) EmitUpgrade(em, ecb, op.Upgrade, owner);
+                            break;
+                        case UndoOperationKind.Object:
+                            valid = ValidObject(em, op.Object.Prefab, op.Object.Position, op.Object.Rotation) &&
+                                    EmitObjectRecord(em, ecb, op.Object);
+                            break;
                         case UndoOperationKind.BuildingUnit:
                             handledCounts = true;
-                            valid = EmitBuildingUnit(em, ecb, snap, op.Building, ref env, out bool emittedSubNets);
-                            if (emittedSubNets) emittedBuildingWithSubNets = true;
+                            valid = EmitBuildingUnit(em, ecb, snap, op.Building, ref env, UseTempModeForBuildingUnits, out bool emittedSubNets);
+                            if (emittedSubNets)
+                            {
+                                emittedSubNetBuildingPositions ??= new List<float3>(4);
+                                emittedSubNetBuildingPositions.Add(op.Building.Position);
+                            }
+                            if (valid && UseTempModeForBuildingUnits)
+                            {
+                                m_TempBuildingEmittedThisStep = true;
+                                if (allowSpatialTempBatch)
+                                {
+                                    tempBuildingBatch ??= new List<SpatialBuildingBatcher.SpatialBuildingSlot>(SpatialBuildingBatcher.MaxSpatialBuildingsPerTempCycle);
+                                    tempBuildingBatch.Add(new SpatialBuildingBatcher.SpatialBuildingSlot
+                                    {
+                                        Position = op.Building.Position,
+                                        OriginalRoadEdge = op.Building.OriginalRoadEdge,
+                                    });
+                                }
+                            }
                             break;
                     }
                     if (!handledCounts)
@@ -1615,6 +1918,13 @@ namespace MarqueeDelete
                     attempted++;
                     if (buildingRequest) buildings++;
                     if (networkRequest) networks++;
+                    if (m_TempBuildingEmittedThisStep &&
+                        (!allowSpatialTempBatch ||
+                         (tempBuildingBatch != null && tempBuildingBatch.Count >= SpatialBuildingBatcher.MaxSpatialBuildingsPerTempCycle)))
+                    {
+                        // Strictly one whole building per Temp -> ApplyTool cycle (or up to 8 spatially isolated buildings when enabled); Frame F+1 runs ApplyTool.
+                        break;
+                    }
                 }
             }
             finally
@@ -1630,8 +1940,8 @@ namespace MarqueeDelete
             }
             double elapsedMs = (Stopwatch.GetTimestamp() - started) * 1000.0 / Stopwatch.Frequency;
             m_BatchPolicy.FinishBatch(elapsedMs, saturated || attempted == MaxRequestsPerStep, waiting);
-            int stepWait = m_BatchPolicy.FrameGap + 1;
-            if (hitBoundary && (snap.ActiveMask & UndoAssetMask.Buildings) != 0 && snap.Nets.Count > 0 && snap.Buildings.Count > 0)
+            int stepWait = m_TempBuildingEmittedThisStep ? 2 : m_BatchPolicy.FrameGap;
+            if (!m_TempBuildingEmittedThisStep && hitBoundary && (snap.ActiveMask & UndoAssetMask.Buildings) != 0 && snap.Nets.Count > 0 && snap.Buildings.Count > 0)
             {
                 stepWait = Math.Max(stepWait, 5);
             }
@@ -1655,7 +1965,7 @@ namespace MarqueeDelete
             return building.SubObjectSubs != null && building.SubObjectSubs.Count > 0;
         }
 
-        private static IEnumerable<UndoOperation> EnumerateOperations(UndoSnapshot snap, UndoAssetMask mask)
+        private IEnumerable<UndoOperation> EnumerateOperations(UndoSnapshot snap, UndoAssetMask mask)
         {
             int netIndex = 0;
             bool emittedNetsOrBuildings = false;
@@ -1680,12 +1990,41 @@ namespace MarqueeDelete
 
                 bool anyDeferredUpgrades = false;
                 bool anyDeferredSubObjectSubs = false;
-                foreach (var building in snap.Buildings)
+                if (UseTempModeForBuildingUnits && EnableSpatialBuildingBatching &&
+                    snap.Buildings.Count >= SpatialBuildingBatcher.MinBatchBuildingCount)
                 {
-                    emittedNetsOrBuildings = true;
-                    if (!anyDeferredUpgrades && HasDeferredUpgrades(building)) anyDeferredUpgrades = true;
-                    if (!anyDeferredSubObjectSubs && HasDeferredSubObjectSubs(building)) anyDeferredSubObjectSubs = true;
-                    yield return new UndoOperation { Kind = UndoOperationKind.BuildingUnit, Building = building };
+                    var slots = new SpatialBuildingBatcher.SpatialBuildingSlot[snap.Buildings.Count];
+                    for (int i = 0; i < snap.Buildings.Count; i++)
+                    {
+                        slots[i] = new SpatialBuildingBatcher.SpatialBuildingSlot
+                        {
+                            Position = snap.Buildings[i].Position,
+                            OriginalRoadEdge = snap.Buildings[i].OriginalRoadEdge,
+                        };
+                    }
+                    List<List<int>> waves = SpatialBuildingBatcher.PartitionIndicesIntoSpatialBatches(slots);
+                    for (int w = 0; w < waves.Count; w++)
+                    {
+                        List<int> wave = waves[w];
+                        for (int k = 0; k < wave.Count; k++)
+                        {
+                            UndoBuildingRecord building = snap.Buildings[wave[k]];
+                            emittedNetsOrBuildings = true;
+                            if (!anyDeferredUpgrades && HasDeferredUpgrades(building)) anyDeferredUpgrades = true;
+                            if (!anyDeferredSubObjectSubs && HasDeferredSubObjectSubs(building)) anyDeferredSubObjectSubs = true;
+                            yield return new UndoOperation { Kind = UndoOperationKind.BuildingUnit, Building = building };
+                        }
+                    }
+                }
+                else
+                {
+                    foreach (var building in snap.Buildings)
+                    {
+                        emittedNetsOrBuildings = true;
+                        if (!anyDeferredUpgrades && HasDeferredUpgrades(building)) anyDeferredUpgrades = true;
+                        if (!anyDeferredSubObjectSubs && HasDeferredSubObjectSubs(building)) anyDeferredSubObjectSubs = true;
+                        yield return new UndoOperation { Kind = UndoOperationKind.BuildingUnit, Building = building };
+                    }
                 }
 
                 // FindOwnersSystem2 runs BEFORE SubObjectSystem in Modification2B and unconditionally
@@ -1803,6 +2142,7 @@ namespace MarqueeDelete
             if (!m_NeedPreExistingSnapshot) return;
             m_NeedPreExistingSnapshot = false;
             m_PreExistingOwners.Clear();
+            m_PreExistingOwnerGrid.Clear();
             if (m_OwnerPrefabs.Count == 0) return;
 
             using (var query = em.CreateEntityQuery(ComponentType.ReadOnly<PrefabRef>(), ComponentType.ReadOnly<Game.Objects.Transform>()))
@@ -1812,21 +2152,60 @@ namespace MarqueeDelete
                 {
                     if (em.HasComponent<Deleted>(candidate) || em.HasComponent<Temp>(candidate)) continue;
                     Entity prefab = em.GetComponentData<PrefabRef>(candidate).m_Prefab;
-                    if (!m_OwnerPrefabs.Contains(prefab)) continue;
+                    bool isBuilding = em.HasComponent<Building>(candidate);
+                    if (!isBuilding && !m_OwnerPrefabs.Contains(prefab)) continue;
                     var transform = em.GetComponentData<Game.Objects.Transform>(candidate);
-                    m_PreExistingOwners.Add(new PreExistingOwner { Prefab = prefab, Position = transform.m_Position });
+                    int idx = m_PreExistingOwners.Count;
+                    m_PreExistingOwners.Add(new PreExistingOwner { Prefab = prefab, Position = transform.m_Position, IsBuilding = isBuilding });
+                    long cellKey = SpatialCellKey(SpatialCellCoord(transform.m_Position.x), SpatialCellCoord(transform.m_Position.z));
+                    if (!m_PreExistingOwnerGrid.TryGetValue(cellKey, out List<int> bucket))
+                    {
+                        bucket = new List<int>(4);
+                        m_PreExistingOwnerGrid[cellKey] = bucket;
+                    }
+                    bucket.Add(idx);
                 }
             }
         }
 
         private bool IsPreExisting(Entity prefab, float3 position)
         {
+            if (m_PreExistingOwnerGrid.Count == 0) return false;
             float limit = OccupancyPolicy.OverlapRadius * OccupancyPolicy.OverlapRadius;
-            for (int i = 0; i < m_PreExistingOwners.Count; i++)
+            int baseCx = SpatialCellCoord(position.x);
+            int baseCz = SpatialCellCoord(position.z);
+            for (int dx = -1; dx <= 1; dx++)
             {
-                PreExistingOwner existing = m_PreExistingOwners[i];
-                if (existing.Prefab != prefab) continue;
-                if (math.distancesq(existing.Position, position) <= limit) return true;
+                for (int dz = -1; dz <= 1; dz++)
+                {
+                    if (!m_PreExistingOwnerGrid.TryGetValue(SpatialCellKey(baseCx + dx, baseCz + dz), out List<int> bucket)) continue;
+                    for (int i = 0; i < bucket.Count; i++)
+                    {
+                        PreExistingOwner existing = m_PreExistingOwners[bucket[i]];
+                        if (existing.Prefab != prefab) continue;
+                        if (math.distancesq(existing.Position, position) <= limit) return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private bool HasPreExistingBuildingAt(float3 position)
+        {
+            if (m_PreExistingOwnerGrid.Count == 0) return false;
+            int baseCx = SpatialCellCoord(position.x);
+            int baseCz = SpatialCellCoord(position.z);
+            for (int dx = -1; dx <= 1; dx++)
+            {
+                for (int dz = -1; dz <= 1; dz++)
+                {
+                    if (!m_PreExistingOwnerGrid.TryGetValue(SpatialCellKey(baseCx + dx, baseCz + dz), out List<int> bucket)) continue;
+                    for (int i = 0; i < bucket.Count; i++)
+                    {
+                        PreExistingOwner existing = m_PreExistingOwners[bucket[i]];
+                        if (existing.IsBuilding && math.distancesq(existing.Position, position) <= 0.01f) return true;
+                    }
+                }
             }
             return false;
         }
@@ -1837,7 +2216,8 @@ namespace MarqueeDelete
         /// </summary>
         private bool OccupiedBeforeRestore(Entity prefab, float3 position)
         {
-            if (!IsPreExisting(prefab, position)) return false;
+            if (!IsPreExisting(prefab, position) && !HasPreExistingBuildingAt(position))
+                return false;
             m_OccupiedRestores++;
             return true;
         }
@@ -2891,6 +3271,7 @@ namespace MarqueeDelete
 
             rec = new UndoNetRecord
             {
+                Original = entity,
                 Prefab = prefab,
                 StartNode = edge.m_Start,
                 EndNode = edge.m_End,
@@ -2958,6 +3339,7 @@ namespace MarqueeDelete
 
             rec = new UndoNetRecord
             {
+                Original = nodeEntity,
                 Prefab = prefab,
                 StartNode = nodeEntity,
                 EndNode = nodeEntity,
@@ -3140,6 +3522,7 @@ namespace MarqueeDelete
 
             rec = new UndoAreaRecord
             {
+                Original = entity,
                 Prefab = prefab,
                 Nodes = nodes,
                 HasSurfaceLayer = hasSurfaceLayer,
@@ -3219,6 +3602,7 @@ namespace MarqueeDelete
 
             rec = new UndoBuildingRecord
             {
+                Original = entity,
                 Prefab = prefab,
                 Position = tr.m_Position,
                 Rotation = tr.m_Rotation,
@@ -3613,6 +3997,7 @@ namespace MarqueeDelete
 
             rec = new UndoObjectRecord
             {
+                Original = entity,
                 Prefab = prefab,
                 Category = category,
                 Position = tr.m_Position,
@@ -3702,26 +4087,28 @@ namespace MarqueeDelete
             }
 
             Entity startEntity = Entity.Null;
+            bool startWideFallback = false;
             if (!hasOwner || !rec.StartNodeOwnedByParent)
             {
                 if (rec.StartNode != Entity.Null && em.Exists(rec.StartNode) && !em.HasComponent<Deleted>(rec.StartNode))
                 {
                     startEntity = rec.StartNode;
                 }
-                else if (TryFindLiveNetNodeNear(em, rec.StartPos, rec.EndPos, liveNodeTolerance, out Entity liveStart))
+                else if (TryFindLiveNetNodeNear(em, rec.Prefab, rec.StartPos, rec.EndPos, liveNodeTolerance, out Entity liveStart, out startWideFallback))
                 {
                     startEntity = liveStart;
                 }
             }
 
             Entity endEntity = Entity.Null;
+            bool endWideFallback = false;
             if (!hasOwner || !rec.EndNodeOwnedByParent)
             {
                 if (rec.EndNode != Entity.Null && em.Exists(rec.EndNode) && !em.HasComponent<Deleted>(rec.EndNode))
                 {
                     endEntity = rec.EndNode;
                 }
-                else if (TryFindLiveNetNodeNear(em, rec.EndPos, rec.StartPos, liveNodeTolerance, out Entity liveEnd))
+                else if (TryFindLiveNetNodeNear(em, rec.Prefab, rec.EndPos, rec.StartPos, liveNodeTolerance, out Entity liveEnd, out endWideFallback))
                 {
                     endEntity = liveEnd;
                 }
@@ -3730,8 +4117,25 @@ namespace MarqueeDelete
             // Check the exact junctions this command would reuse, including changes since a resume.
             if (snapshot != null && !hasOwner && !LiveNetLinksIntact(em, rec, startEntity, endEntity, snapshot))
             {
-                m_NetIdentityRejected++;
-                return false;
+                // If a speculative wide fallback (0.5m..2.0m) snapped onto an unrelated nearby junction
+                // during bulk undo, drop that speculative snap instead of rejecting the road. Strict
+                // matches (<= 0.5m) are never dropped so foreign splices and replaced junctions stay blocked.
+                bool retried = false;
+                if (startWideFallback && startEntity != Entity.Null)
+                {
+                    startEntity = Entity.Null;
+                    retried = true;
+                }
+                if (endWideFallback && endEntity != Entity.Null)
+                {
+                    endEntity = Entity.Null;
+                    retried = true;
+                }
+                if (!retried || !LiveNetLinksIntact(em, rec, startEntity, endEntity, snapshot))
+                {
+                    m_NetIdentityRejected++;
+                    return false;
+                }
             }
 
             if (startEntity != Entity.Null && startEntity == endEntity)
@@ -3847,9 +4251,17 @@ namespace MarqueeDelete
             return true;
         }
 
-        private bool TryFindLiveNetNodeNear(EntityManager em, float3 recordedPos, float3 oppositePos, float maxTolerance, out Entity found)
+        private bool TryFindLiveNetNodeNear(
+            EntityManager em,
+            Entity recPrefab,
+            float3 recordedPos,
+            float3 oppositePos,
+            float maxTolerance,
+            out Entity found,
+            out bool usedWideFallback)
         {
             found = Entity.Null;
+            usedWideFallback = false;
             int frame = UnityEngine.Time.frameCount;
             if (m_LiveNetNodeGridFrame != frame)
             {
@@ -3865,16 +4277,41 @@ namespace MarqueeDelete
                             em.HasComponent<Owner>(candidate)) continue;
                         float3 pos = em.GetComponentData<NetNode>(candidate).m_Position;
                         if (!IsFinite(pos)) continue;
+
+                        Layer connectLayers = Layer.None;
+                        bool hasNetData = false;
+                        if (em.HasComponent<PrefabRef>(candidate))
+                        {
+                            Entity candPrefab = em.GetComponentData<PrefabRef>(candidate).m_Prefab;
+                            if (candPrefab != Entity.Null && em.Exists(candPrefab) && em.HasComponent<NetData>(candPrefab))
+                            {
+                                connectLayers = em.GetComponentData<NetData>(candPrefab).m_ConnectLayers;
+                                hasNetData = true;
+                            }
+                        }
+
                         long key = SpatialCellKey(SpatialCellCoord(pos.x), SpatialCellCoord(pos.z));
                         if (!m_LiveNetNodeGrid.TryGetValue(key, out var bucket))
                         {
                             bucket = new List<LivePosEntry>(4);
                             m_LiveNetNodeGrid[key] = bucket;
                         }
-                        bucket.Add(new LivePosEntry { Entity = candidate, Position = pos });
+                        bucket.Add(new LivePosEntry
+                        {
+                            Entity = candidate,
+                            Position = pos,
+                            ConnectLayers = connectLayers,
+                            HasNetData = hasNetData,
+                        });
                     }
                 }
                 m_LiveNetNodeGridFrame = frame;
+            }
+
+            Layer recLayers = Layer.None;
+            if (recPrefab != Entity.Null && em.Exists(recPrefab) && em.HasComponent<NetData>(recPrefab))
+            {
+                recLayers = em.GetComponentData<NetData>(recPrefab).m_ConnectLayers;
             }
 
             float strictSq = NetConnectivityPolicy.EndpointTolerance * NetConnectivityPolicy.EndpointTolerance;
@@ -3895,6 +4332,12 @@ namespace MarqueeDelete
                     for (int i = 0; i < bucket.Count; i++)
                     {
                         LivePosEntry entry = bucket[i];
+                        if (recLayers != Layer.None && entry.HasNetData && entry.ConnectLayers != Layer.None &&
+                            (recLayers & entry.ConnectLayers) == 0)
+                        {
+                            continue;
+                        }
+
                         float distSq = math.distancesq(entry.Position, recordedPos);
                         if (distSq <= bestStrict)
                         {
@@ -3910,8 +4353,19 @@ namespace MarqueeDelete
                 }
             }
 
-            found = foundStrict != Entity.Null ? foundStrict : foundWide;
-            return found != Entity.Null;
+            if (foundStrict != Entity.Null)
+            {
+                found = foundStrict;
+                usedWideFallback = false;
+                return true;
+            }
+            if (foundWide != Entity.Null)
+            {
+                found = foundWide;
+                usedWideFallback = true;
+                return true;
+            }
+            return false;
         }
 
         private Entity ResolveAttachedParent(EntityManager em, in UndoAttachedRef info, Entity legacyParent)
@@ -3920,6 +4374,10 @@ namespace MarqueeDelete
             {
                 return legacyParent;
             }
+            Entity replacement = Remaps?.Resolve(em, info.OriginalEntity, info.Prefab) ?? Entity.Null;
+            if (replacement != Entity.Null && replacement != info.OriginalEntity &&
+                em.Exists(replacement) && !em.HasComponent<Deleted>(replacement))
+                return replacement;
             if (info.OriginalEntity == Entity.Null || info.Prefab == Entity.Null || !em.Exists(info.Prefab))
             {
                 return Entity.Null;
@@ -4028,6 +4486,7 @@ namespace MarqueeDelete
             float maxDistSq = (info.IsNetEdge || info.IsNetNode) ? 16.0f : 1.0f;
             Entity bestEntity = Entity.Null;
             float bestDistSq = maxDistSq;
+            bool ambiguous = false;
             int baseCx = SpatialCellCoord(info.Position.x);
             int baseCz = SpatialCellCoord(info.Position.z);
             for (int dx = -1; dx <= 1; dx++)
@@ -4040,15 +4499,21 @@ namespace MarqueeDelete
                         LivePrefabPosEntry entry = bucket[i];
                         if (entry.Prefab != info.Prefab) continue;
                         float dSq = math.distancesq(entry.Position, info.Position);
-                        if (dSq <= bestDistSq)
+                        if (dSq > maxDistSq) continue;
+                        if (bestEntity != Entity.Null && math.abs(dSq - bestDistSq) <= 0.0025f)
+                        {
+                            ambiguous = true;
+                        }
+                        else if (bestEntity == Entity.Null || dSq < bestDistSq)
                         {
                             bestDistSq = dSq;
                             bestEntity = entry.Entity;
+                            ambiguous = false;
                         }
                     }
                 }
             }
-            return bestEntity;
+            return ambiguous ? Entity.Null : bestEntity;
         }
 
         private static bool HasSignificantElevation(float2 a, float2 b)
@@ -4061,7 +4526,8 @@ namespace MarqueeDelete
             EntityManager em,
             EntityCommandBuffer ecb,
             in UndoNetRecord rec,
-            in OwnerDefinition ownerDef)
+            in OwnerDefinition ownerDef,
+            bool useTempMode = false)
         {
             if (rec.Prefab == Entity.Null || !em.Exists(rec.Prefab) || !em.HasComponent<Game.Prefabs.NetData>(rec.Prefab))
             {
@@ -4108,14 +4574,14 @@ namespace MarqueeDelete
                 {
                     m_Prefab = rec.Prefab,
                     m_Owner = Entity.Null,
-                    m_Flags = CreationFlags.Permanent,
+                    m_Flags = useTempMode ? default(CreationFlags) : CreationFlags.Permanent,
                     m_RandomSeed = rec.Seed,
                 });
                 ecb.AddComponent(nodeCarrier, ownerDef);
                 ecb.AddComponent(nodeCarrier, nodeCourse);
                 if (rec.HasUpgraded) ecb.AddComponent(nodeCarrier, new Upgraded { m_Flags = rec.UpgradedFlags });
                 ecb.AddComponent<Updated>(nodeCarrier);
-                ecb.AddComponent<Deleted>(nodeCarrier);
+                if (!useTempMode) ecb.AddComponent<Deleted>(nodeCarrier);
                 return true;
             }
 
@@ -4129,7 +4595,7 @@ namespace MarqueeDelete
                 {
                     startEntity = rec.StartNode;
                 }
-                else if (TryFindLiveNetNodeNear(em, rec.StartPos, rec.EndPos, 2.0f, out Entity liveStart))
+                else if (TryFindLiveNetNodeNear(em, rec.Prefab, rec.StartPos, rec.EndPos, 2.0f, out Entity liveStart, out _))
                 {
                     startEntity = liveStart;
                 }
@@ -4143,7 +4609,7 @@ namespace MarqueeDelete
                 {
                     endEntity = rec.EndNode;
                 }
-                else if (TryFindLiveNetNodeNear(em, rec.EndPos, rec.StartPos, 2.0f, out Entity liveEnd))
+                else if (TryFindLiveNetNodeNear(em, rec.Prefab, rec.EndPos, rec.StartPos, 2.0f, out Entity liveEnd, out _))
                 {
                     endEntity = liveEnd;
                 }
@@ -4228,7 +4694,7 @@ namespace MarqueeDelete
             {
                 m_Prefab = rec.Prefab,
                 m_Owner = Entity.Null,
-                m_Flags = CreationFlags.Permanent,
+                m_Flags = useTempMode ? default(CreationFlags) : CreationFlags.Permanent,
                 m_RandomSeed = rec.Seed,
             });
             ecb.AddComponent(carrier, ownerDef);
@@ -4236,7 +4702,7 @@ namespace MarqueeDelete
             if (rec.HasUpgraded) ecb.AddComponent(carrier, new Upgraded { m_Flags = rec.UpgradedFlags });
             if (rec.HasCustomColor) ecb.AddComponent(carrier, new NetCustomColorVariation { m_ColorSet = rec.CustomColor });
             ecb.AddComponent<Updated>(carrier);
-            ecb.AddComponent<Deleted>(carrier);
+            if (!useTempMode) ecb.AddComponent<Deleted>(carrier);
             return true;
         }
 
@@ -4244,7 +4710,8 @@ namespace MarqueeDelete
             EntityManager em,
             EntityCommandBuffer ecb,
             in UndoAreaRecord rec,
-            in OwnerDefinition ownerDef)
+            in OwnerDefinition ownerDef,
+            bool useTempMode = false)
         {
             if (!ValidPrefab<Game.Prefabs.AreaData>(em, rec.Prefab) || rec.Nodes == null || rec.Nodes.Length < 3)
             {
@@ -4256,7 +4723,7 @@ namespace MarqueeDelete
             {
                 m_Prefab = rec.Prefab,
                 m_Owner = Entity.Null,
-                m_Flags = CreationFlags.Permanent,
+                m_Flags = useTempMode ? default(CreationFlags) : CreationFlags.Permanent,
                 m_RandomSeed = rec.Seed,
             });
             ecb.AddComponent(carrier, ownerDef);
@@ -4270,7 +4737,7 @@ namespace MarqueeDelete
                 nodes.Add(rec.Nodes[i]);
             }
             ecb.AddComponent<Updated>(carrier);
-            ecb.AddComponent<Deleted>(carrier);
+            if (!useTempMode) ecb.AddComponent<Deleted>(carrier);
             return true;
         }
 
@@ -4279,14 +4746,15 @@ namespace MarqueeDelete
             EntityCommandBuffer ecb,
             in UndoUpgradeRecord upg,
             in UndoBuildingRecord parentBld,
-            in OwnerDefinition ownerDef)
+            in OwnerDefinition ownerDef,
+            bool useTempMode = false)
         {
             if (!ValidObject(em, upg.Prefab, upg.Position, upg.Rotation))
             {
                 return false;
             }
 
-            CreationFlags upgFlags = CreationFlags.Permanent | CreationFlags.Upgrade;
+            CreationFlags upgFlags = useTempMode ? CreationFlags.Upgrade : (CreationFlags.Permanent | CreationFlags.Upgrade);
             if (upg.HasElevation && (upg.ElevationFlags & ElevationFlags.Lowered) != 0)
             {
                 upgFlags |= CreationFlags.Lowered;
@@ -4316,7 +4784,7 @@ namespace MarqueeDelete
                 m_PrefabSubIndex = -1,
             });
             ecb.AddComponent<Updated>(upgCarrier);
-            ecb.AddComponent<Deleted>(upgCarrier);
+            if (!useTempMode) ecb.AddComponent<Deleted>(upgCarrier);
             return true;
         }
 
@@ -4357,7 +4825,8 @@ namespace MarqueeDelete
             int expectedCount,
             ref PrefabSubNetEnv env,
             out int emittedCount,
-            out int skippedCount)
+            out int skippedCount,
+            bool useTempMode = false)
         {
             emittedCount = 0;
             skippedCount = 0;
@@ -4386,9 +4855,9 @@ namespace MarqueeDelete
                 }
             }
 
-            // Normalize the shared endpoints before projecting them onto terrain. Leaving the
-            // node at its prefab height after adjusting the curve can put an entrance below grade.
-            var nodePositions = new Dictionary<int, float4>();
+            // Pass 1: accumulate shared node local positions and track fixed-height anchors
+            // (ParentMesh >= 0 or FlattenTerrain SubNets set the canonical height of shared nodes).
+            var nodePositions = new Dictionary<int, float4>(prefabSubNets.Length * 2);
             var fixedHeightNodes = new HashSet<int>();
             for (int i = 0; i < prefabSubNets.Length; i++)
             {
@@ -4405,7 +4874,28 @@ namespace MarqueeDelete
                     subnet.m_Curve.d, flattenTerrain || subnet.m_ParentMesh.y >= 0);
             }
 
-            // Pass 2: replicate NetUtils.GetSubNet + CreateSubNet per prefab SubNet entry.
+            // Precompute canonical local & world positions per shared m_NodeIndex so every edge
+            // referencing the same node index emits bit-identical endpoint coordinates.
+            var canonicalLocal = new Dictionary<int, float3>(nodePositions.Count);
+            var canonicalWorld = new Dictionary<int, float3>(nodePositions.Count);
+            foreach (var kv in nodePositions)
+            {
+                float3 avgLocal = kv.Value.xyz / math.max(1f, kv.Value.w);
+                canonicalLocal[kv.Key] = avgLocal;
+
+                float3 worldPos = ObjectUtils.LocalToWorld(ownerTransform.m_Position, ownerTransform.m_Rotation, avgLocal);
+                if (!fixedHeightNodes.Contains(kv.Key) && env.HasTerrain)
+                {
+                    float groundY = TerrainUtils.SampleHeight(ref env.TerrainData, worldPos);
+                    if (math.isfinite(groundY))
+                    {
+                        worldPos.y = groundY + avgLocal.y;
+                    }
+                }
+                canonicalWorld[kv.Key] = worldPos;
+            }
+
+            // Pass 2: emit each prefab SubNet course aligned to canonical shared node positions.
             for (int i = 0; i < prefabSubNets.Length; i++)
             {
                 Game.Prefabs.SubNet sn = prefabSubNets[i];
@@ -4440,15 +4930,15 @@ namespace MarqueeDelete
                     continue;
                 }
 
-                if (nodePositions.TryGetValue(sn.m_NodeIndex.x, out float4 sharedStart))
+                if (sn.m_NodeIndex.x >= 0 && canonicalLocal.TryGetValue(sn.m_NodeIndex.x, out float3 sharedLocalStart))
                 {
-                    float3 delta = sharedStart.xyz / sharedStart.w - localCurve.a;
+                    float3 delta = sharedLocalStart - localCurve.a;
                     localCurve.a += delta;
                     localCurve.b += delta;
                 }
-                if (nodePositions.TryGetValue(sn.m_NodeIndex.y, out float4 sharedEnd))
+                if (sn.m_NodeIndex.y >= 0 && canonicalLocal.TryGetValue(sn.m_NodeIndex.y, out float3 sharedLocalEnd))
                 {
-                    float3 delta = sharedEnd.xyz / sharedEnd.w - localCurve.d;
+                    float3 delta = sharedLocalEnd - localCurve.d;
                     localCurve.d += delta;
                     localCurve.c += delta;
                 }
@@ -4490,20 +4980,45 @@ namespace MarqueeDelete
                 }
                 else if (!flattenTerrain && env.HasTerrain && (!startFixed || !endFixed))
                 {
+                    bool linearMiddle = startFixed || endFixed;
                     worldCurve = NetUtils.AdjustPosition(
                         new Game.Net.Curve { m_Bezier = worldCurve },
-                        startFixed, startFixed || endFixed, endFixed,
+                        startFixed, linearMiddle, endFixed,
                         ref env.TerrainData).m_Bezier;
 
-                    // AdjustPosition keeps fixed world endpoints and interpolates the inner
-                    // controls when one end is fixed. That interpolation already includes
-                    // the fixed endpoint's local height offset.
                     float fixedStartOffset = startFixed ? localCurve.a.y : 0f;
                     float fixedEndOffset = endFixed ? localCurve.d.y : 0f;
                     if (!startFixed) worldCurve.a.y += localCurve.a.y;
                     if (!endFixed) worldCurve.d.y += localCurve.d.y;
-                    worldCurve.b.y += localCurve.b.y - math.lerp(fixedStartOffset, fixedEndOffset, 1f / 3f);
-                    worldCurve.c.y += localCurve.c.y - math.lerp(fixedStartOffset, fixedEndOffset, 2f / 3f);
+                    if (linearMiddle)
+                    {
+                        worldCurve.b.y += localCurve.b.y - math.lerp(fixedStartOffset, fixedEndOffset, 1f / 3f);
+                        worldCurve.c.y += localCurve.c.y - math.lerp(fixedStartOffset, fixedEndOffset, 2f / 3f);
+                    }
+                    else
+                    {
+                        worldCurve.b.y += localCurve.b.y;
+                        worldCurve.c.y += localCurve.c.y;
+                    }
+                }
+
+                // Snap shared node endpoints to canonicalWorld so GenerateNodesSystem merges them cleanly.
+                if (!onWater)
+                {
+                    if (sn.m_NodeIndex.x >= 0 && canonicalWorld.TryGetValue(sn.m_NodeIndex.x, out float3 cwStart))
+                    {
+                        float dy = cwStart.y - worldCurve.a.y;
+                        worldCurve.a = cwStart;
+                        worldCurve.b.y += dy * (2f / 3f);
+                        worldCurve.c.y += dy * (1f / 3f);
+                    }
+                    if (sn.m_NodeIndex.y >= 0 && canonicalWorld.TryGetValue(sn.m_NodeIndex.y, out float3 cwEnd))
+                    {
+                        float dy = cwEnd.y - worldCurve.d.y;
+                        worldCurve.d = cwEnd;
+                        worldCurve.c.y += dy * (2f / 3f);
+                        worldCurve.b.y += dy * (1f / 3f);
+                    }
                 }
 
                 if (!IsBezierFinite(worldCurve))
@@ -4521,6 +5036,11 @@ namespace MarqueeDelete
                     startFlags |= CoursePosFlags.IsLast;
                     endFlags |= CoursePosFlags.IsFirst;
                 }
+                if (liveOwnerEntity != Entity.Null && ownerDef.m_Prefab == Entity.Null)
+                {
+                    startFlags |= CoursePosFlags.FreeHeight;
+                    endFlags |= CoursePosFlags.FreeHeight;
+                }
 
                 int seed = unchecked((baseSeed * 397) ^ (i + 1) ^ sn.m_Prefab.Index);
                 if (seed == 0) seed = i + 1;
@@ -4530,7 +5050,7 @@ namespace MarqueeDelete
                 {
                     m_Prefab = sn.m_Prefab,
                     m_Owner = liveOwnerEntity,
-                    m_Flags = CreationFlags.Permanent,
+                    m_Flags = useTempMode ? default(CreationFlags) : CreationFlags.Permanent,
                     m_RandomSeed = seed,
                 });
                 if (liveOwnerEntity == Entity.Null)
@@ -4571,7 +5091,7 @@ namespace MarqueeDelete
                     ecb.AddComponent(carrier, new Upgraded { m_Flags = sn.m_Upgrades });
                 }
                 ecb.AddComponent<Updated>(carrier);
-                ecb.AddComponent<Deleted>(carrier);
+                if (!useTempMode) ecb.AddComponent<Deleted>(carrier);
                 emittedCount++;
             }
 
@@ -4689,12 +5209,14 @@ namespace MarqueeDelete
             UndoSnapshot snap,
             in UndoBuildingRecord building,
             ref PrefabSubNetEnv env,
+            bool useTempMode,
             out bool emittedSubNets)
         {
             emittedSubNets = false;
             int unitTotal = CountInlineBuildingUnitItems(building);
             bool rootValid = ValidObject(em, building.Prefab, building.Position, building.Rotation) &&
-                             !OccupiedBeforeRestore(building.Prefab, building.Position);
+                             !OccupiedBeforeRestore(building.Prefab, building.Position) &&
+                             EmitBuildingRoot(em, ecb, snap, building, useTempMode);
             if (!rootValid)
             {
                 snap.SkippedCount += unitTotal;
@@ -4702,7 +5224,6 @@ namespace MarqueeDelete
                 return false;
             }
 
-            EmitBuildingRoot(em, ecb, snap, building);
             int restored = 1;
             int skipped = 0;
 
@@ -4711,7 +5232,7 @@ namespace MarqueeDelete
             {
                 for (int i = 0; i < building.SubAreas.Count; i++)
                 {
-                    if (EmitAreaRecordWithOwnerDef(em, ecb, building.SubAreas[i], bldOwnerDef)) restored++;
+                    if (EmitAreaRecordWithOwnerDef(em, ecb, building.SubAreas[i], bldOwnerDef, useTempMode)) restored++;
                     else skipped++;
                 }
             }
@@ -4729,7 +5250,8 @@ namespace MarqueeDelete
                     building.PrefabSubNetCount,
                     ref env,
                     out int subRestored,
-                    out int subSkipped);
+                    out int subSkipped,
+                    useTempMode);
                 restored += subRestored;
                 skipped += subSkipped;
                 if (subRestored > 0) emittedSubNets = true;
@@ -4738,7 +5260,7 @@ namespace MarqueeDelete
             {
                 for (int i = 0; i < building.SubNets.Count; i++)
                 {
-                    if (EmitSubNetWithOwnerDef(em, ecb, building.SubNets[i], bldOwnerDef))
+                    if (EmitSubNetWithOwnerDef(em, ecb, building.SubNets[i], bldOwnerDef, useTempMode))
                     {
                         restored++;
                         emittedSubNets = true;
@@ -4752,7 +5274,7 @@ namespace MarqueeDelete
                 {
                     UndoUpgradeRecord upg = building.Upgrades[u];
                     if (!upg.IsPhysical) continue;
-                    if (!EmitUpgradeWithOwnerDef(em, ecb, upg, building, bldOwnerDef))
+                    if (!EmitUpgradeWithOwnerDef(em, ecb, upg, building, bldOwnerDef, useTempMode))
                     {
                         skipped += 1 + (upg.SubAreas != null ? upg.SubAreas.Count : 0) +
                                    (upg.PrefabSubNetCount > 0 ? upg.PrefabSubNetCount : (upg.SubNets != null ? upg.SubNets.Count : 0));
@@ -4765,7 +5287,7 @@ namespace MarqueeDelete
                     {
                         for (int i = 0; i < upg.SubAreas.Count; i++)
                         {
-                            if (EmitAreaRecordWithOwnerDef(em, ecb, upg.SubAreas[i], upgOwnerDef)) restored++;
+                            if (EmitAreaRecordWithOwnerDef(em, ecb, upg.SubAreas[i], upgOwnerDef, useTempMode)) restored++;
                             else skipped++;
                         }
                     }
@@ -4783,7 +5305,8 @@ namespace MarqueeDelete
                             upg.PrefabSubNetCount,
                             ref env,
                             out int upgRestored,
-                            out int upgSkipped);
+                            out int upgSkipped,
+                            useTempMode);
                         restored += upgRestored;
                         skipped += upgSkipped;
                         if (upgRestored > 0) emittedSubNets = true;
@@ -4792,7 +5315,7 @@ namespace MarqueeDelete
                     {
                         for (int i = 0; i < upg.SubNets.Count; i++)
                         {
-                            if (EmitSubNetWithOwnerDef(em, ecb, upg.SubNets[i], upgOwnerDef))
+                            if (EmitSubNetWithOwnerDef(em, ecb, upg.SubNets[i], upgOwnerDef, useTempMode))
                             {
                                 restored++;
                                 emittedSubNets = true;
@@ -4808,7 +5331,7 @@ namespace MarqueeDelete
             return true;
         }
 
-        private static void EmitAreaRecord(
+        private static bool EmitAreaRecord(
             EntityManager em,
             EntityCommandBuffer ecb,
             in UndoAreaRecord rec,
@@ -4817,12 +5340,14 @@ namespace MarqueeDelete
         {
             if (rec.Prefab == Entity.Null || !em.Exists(rec.Prefab) || rec.Nodes == null || rec.Nodes.Length < 3)
             {
-                return;
+                return false;
             }
 
             Entity effectiveOwner = hasOwner ? ownerEntity : Entity.Null;
-            if (!hasOwner && rec.LiveOwner != Entity.Null && em.Exists(rec.LiveOwner) && !em.HasComponent<Deleted>(rec.LiveOwner))
+            if (!hasOwner && rec.LiveOwner != Entity.Null)
             {
+                if (!em.Exists(rec.LiveOwner) || em.HasComponent<Deleted>(rec.LiveOwner) ||
+                    em.HasComponent<Temp>(rec.LiveOwner)) return false;
                 effectiveOwner = rec.LiveOwner;
             }
 
@@ -4845,22 +5370,24 @@ namespace MarqueeDelete
             }
             ecb.AddComponent<Updated>(carrier);
             ecb.AddComponent<Deleted>(carrier);
+            return true;
         }
 
-        private void EmitBuildingRoot(EntityManager em, EntityCommandBuffer ecb, UndoSnapshot snapshot, in UndoBuildingRecord rec)
+        private bool EmitBuildingRoot(EntityManager em, EntityCommandBuffer ecb, UndoSnapshot snapshot, in UndoBuildingRecord rec, bool useTempMode = false)
         {
             if (rec.Prefab == Entity.Null || !em.Exists(rec.Prefab))
             {
-                return;
+                return false;
             }
 
-            CreationFlags flags = CreationFlags.Permanent;
+            CreationFlags flags = useTempMode ? default(CreationFlags) : CreationFlags.Permanent;
             if (rec.HasElevation && (rec.ElevationFlags & ElevationFlags.Lowered) != 0)
             {
                 flags |= CreationFlags.Lowered;
             }
 
             Entity attached = ResolveAttachedParent(em, rec.AttachedInfo, rec.AttachedParent);
+            if (attached == Entity.Null && rec.AttachedParent != Entity.Null) return false;
             if (attached != Entity.Null)
             {
                 flags |= CreationFlags.Attach;
@@ -4889,9 +5416,10 @@ namespace MarqueeDelete
                 m_ColorVariationNumber = rec.HasColorVariation ? rec.ColorVariationNumber : (byte)0,
             });
             ecb.AddComponent<Updated>(carrier);
-            ecb.AddComponent<Deleted>(carrier);
-            snapshot.SubmittedBuildings.Add(new UndoBuildingRefreshTarget(rec.Prefab, rec.Position, rec.Rotation, snapshot.OperationId, rec.OriginalRoadEdge));
-
+            if (!useTempMode) ecb.AddComponent<Deleted>(carrier);
+            Remaps?.ExpectObject(rec.Original, rec.Prefab, rec.Seed, rec.Position, rec.Rotation);
+            snapshot.SubmittedBuildings.Add(new UndoBuildingRefreshTarget(rec.Prefab, rec.Position, rec.Rotation, snapshot.OperationId, rec.OriginalRoadEdge, useTempMode));
+            return true;
         }
 
         private static void EmitUpgrade(EntityManager em, EntityCommandBuffer ecb, in UndoUpgradeRecord upg, Entity owner)
@@ -4945,11 +5473,11 @@ namespace MarqueeDelete
 
         }
 
-        private void EmitObjectRecord(EntityManager em, EntityCommandBuffer ecb, in UndoObjectRecord rec)
+        private bool EmitObjectRecord(EntityManager em, EntityCommandBuffer ecb, in UndoObjectRecord rec)
         {
             if (rec.Prefab == Entity.Null || !em.Exists(rec.Prefab))
             {
-                return;
+                return false;
             }
 
             CreationFlags flags = CreationFlags.Permanent;
@@ -4959,6 +5487,7 @@ namespace MarqueeDelete
             }
 
             Entity attached = ResolveAttachedParent(em, rec.AttachedInfo, rec.AttachedParent);
+            if (attached == Entity.Null && rec.AttachedParent != Entity.Null) return false;
             if (attached != Entity.Null)
             {
                 flags |= CreationFlags.Attach;
@@ -4994,6 +5523,8 @@ namespace MarqueeDelete
             });
             ecb.AddComponent<Updated>(carrier);
             ecb.AddComponent<Deleted>(carrier);
+            Remaps?.ExpectObject(rec.Original, rec.Prefab, rec.Seed, rec.Position, rec.Rotation);
+            return true;
         }
     }
 }

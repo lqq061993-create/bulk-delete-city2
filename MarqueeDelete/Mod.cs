@@ -63,7 +63,9 @@ namespace MarqueeDelete
                 // Undo systems build game-specific ECS queries as soon as they are created.
                 if (CanSubmitDeletion && CanUndoRebuild)
                 {
-                    updateSystem.UpdateAt<MarqueeDeleteUndoSystem>(SystemUpdatePhase.ToolUpdate);
+                    updateSystem.UpdateBefore<MarqueeDeleteUndoSystem, Game.Tools.ToolOutputSystem>(SystemUpdatePhase.ToolUpdate);
+                    updateSystem.UpdateBefore<UndoTempGuardSystem, Game.Tools.CourseSplitSystem>(SystemUpdatePhase.PostTool);
+                    updateSystem.UpdateAt<UndoRemapObserveSystem>(SystemUpdatePhase.ModificationEnd);
                     updateSystem.UpdateAt<GlobalUndoPreApplySystem>(SystemUpdatePhase.ApplyTool);
                     updateSystem.UpdateAt<GlobalUndoPostApplySystem>(SystemUpdatePhase.PostTool);
                 }

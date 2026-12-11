@@ -13,9 +13,11 @@
     <Compile Include="../DeletionPolicies.cs" Link="DeletionPolicies.cs"/>
     <Compile Include="../Compatibility.cs" Link="Compatibility.cs"/>
     <Compile Include="../DeletionUndo.cs" Link="DeletionUndo.cs"/>
+    <Compile Include="../EntityRemapTable.cs" Link="EntityRemapTable.cs"/>
     <Compile Include="../GlobalUndo.cs" Link="GlobalUndo.cs"/>
     <Compile Include="../GlobalUndoPolicy.cs" Link="GlobalUndoPolicy.cs"/>
     <Compile Include="../SelectiveUndoLogic.cs" Link="SelectiveUndoLogic.cs"/>
+    <Compile Include="../SpatialBuildingBatcher.cs" Link="SpatialBuildingBatcher.cs"/>
     <Compile Include="../UndoBatchPolicy.cs" Link="UndoBatchPolicy.cs"/>
     <Compile Include="../BrushGeometry.cs" Link="BrushGeometry.cs"/>
     <Compile Include="../BrushSelection.cs" Link="BrushSelection.cs"/>

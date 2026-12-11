@@ -85,6 +85,8 @@ namespace MarqueeDelete
         public Entity OwnerEntity;
         public bool HasUpgraded;
         public CompositionFlags UpgradedFlags;
+        public bool HasRoundabout;
+        public float RoundaboutRadius;
         public bool HasCustomColor;
         public ColorSet CustomColor;
         public bool HasElevation;
@@ -109,6 +111,8 @@ namespace MarqueeDelete
         public float2 TargetNodeElevation;
         public bool TargetNodeHasUpgraded;
         public CompositionFlags TargetNodeUpgradedFlags;
+        public bool TargetNodeHasRoundabout;
+        public float TargetNodeRoundaboutRadius;
         public Entity TargetNodePrefab;
         public bool RequireSingleConnectedEdge;
 
@@ -251,6 +255,8 @@ namespace MarqueeDelete
 
     internal sealed class GlobalUndoManager
     {
+        internal readonly EntityRemapTable Remaps = new EntityRemapTable();
+
         private readonly GlobalUndoHistoryStack<GlobalUndoTransaction> m_History =
             new GlobalUndoHistoryStack<GlobalUndoTransaction>(GlobalUndoPolicy.DefaultHistoryDepth, TerrainTileLogic.DefaultMemoryBudgetBytes);
         private readonly StrokeCoalescerState m_Coalescer = new StrokeCoalescerState();
@@ -268,6 +274,7 @@ namespace MarqueeDelete
         private int m_ActivePhaseIndex;
         private UndoAssetMask m_ActiveMask = UndoAssetMask.All;
         private bool m_ActivePaused;
+        private bool m_ActivePausedSincePhase0;
         private bool m_ActiveUsingDeletionUndo;
         private int m_ActiveTotalWork;
         private int m_ActiveCompletedWork;
@@ -350,6 +357,7 @@ namespace MarqueeDelete
 
         public void ClearHistory(DeletionUndoManager deletionUndo)
         {
+            Remaps.Clear();
             m_OpenStroke = null;
             m_PreApplyFrame = -1;
             m_Coalescer.Reset();
@@ -1155,6 +1163,8 @@ namespace MarqueeDelete
                 OwnerEntity = ownerEnt,
                 HasUpgraded = em.HasComponent<Upgraded>(orig),
                 UpgradedFlags = em.HasComponent<Upgraded>(orig) ? em.GetComponentData<Upgraded>(orig).m_Flags : default,
+                HasRoundabout = em.HasComponent<Roundabout>(orig),
+                RoundaboutRadius = em.HasComponent<Roundabout>(orig) ? em.GetComponentData<Roundabout>(orig).m_Radius : 0f,
                 HasCustomColor = em.HasComponent<NetCustomColorVariation>(orig),
                 CustomColor = em.HasComponent<NetCustomColorVariation>(orig) ? em.GetComponentData<NetCustomColorVariation>(orig).m_ColorSet : default,
                 HasElevation = em.HasComponent<NetElevation>(orig),
@@ -1265,6 +1275,13 @@ namespace MarqueeDelete
                 {
                     return true;
                 }
+            }
+
+            bool liveHasRoundabout = em.HasComponent<Roundabout>(entity);
+            if (liveHasRoundabout != before.HasRoundabout ||
+                (liveHasRoundabout && math.abs(em.GetComponentData<Roundabout>(entity).m_Radius - before.RoundaboutRadius) > 0.01f))
+            {
+                return true;
             }
 
             bool liveHasCustomColor = em.HasComponent<NetCustomColorVariation>(entity);
@@ -1534,6 +1551,8 @@ namespace MarqueeDelete
                     patch.TargetNodeElevation = oldEndNodeMeta.Elevation;
                     patch.TargetNodeHasUpgraded = oldEndNodeMeta.HasUpgraded;
                     patch.TargetNodeUpgradedFlags = oldEndNodeMeta.UpgradedFlags;
+                    patch.TargetNodeHasRoundabout = oldEndNodeMeta.HasRoundabout;
+                    patch.TargetNodeRoundaboutRadius = oldEndNodeMeta.RoundaboutRadius;
                     patch.TargetNodePrefab = oldEndNodeMeta.Prefab;
                     patch.RequireSingleConnectedEdge = true;
                     bool isSemantic = (lin.Flags & TempFlags.Upgrade) != 0 ||
@@ -1856,26 +1875,64 @@ namespace MarqueeDelete
             return EntityOrder.Sorted(edges).ToArray();
         }
 
-        private static bool MatchesRoadState(EntityManager em, Entity entity, in InPlaceNetRecord expected)
+        private static bool MatchesRoadState(EntityManager em, Entity entity, in InPlaceNetRecord expected, bool allowPostDeleteNodeRotation)
         {
             return IsAlivePermanent(em, entity) && em.HasComponent<PrefabRef>(entity) &&
                    em.HasComponent<Edge>(entity) == expected.HasEdge &&
                    em.HasComponent<NetNode>(entity) == expected.IsNode &&
                    em.HasComponent<Curve>(entity) == expected.HasCurve &&
                    HasSameOwner(em, expected, entity) &&
-                   !HasNetMutatedInPlace(em, entity, expected);
+                   !HasNetMutatedInPlace(em, entity, expected, ignoreNodeRotation: allowPostDeleteNodeRotation);
         }
 
-        private static bool ValidateInPlacePatches(EntityManager em, GlobalUndoTransaction tx, bool beforeFirstWrite)
+        private static bool ValidateInPlacePatches(
+            EntityManager em,
+            GlobalUndoTransaction tx,
+            bool beforeFirstWrite,
+            bool pausedSincePhase0,
+            out string conflictReason)
         {
+            conflictReason = string.Empty;
+            bool checkFullState = beforeFirstWrite || pausedSincePhase0 || tx.CreatedEntities.Count == 0;
+            bool allowPostDeleteNodeRotation = !beforeFirstWrite && tx.CreatedEntities.Count > 0;
             foreach (var entry in tx.InPlaceNetPatches)
             {
                 InPlaceNetRecord patch = entry.Value;
-                if (!tx.InPlaceNetExpected.TryGetValue(entry.Key, out InPlaceNetExpectedState expected) ||
-                    !MatchesRoadState(em, entry.Key, expected.EntityState) ||
-                    (patch.MoveNodeEntity != Entity.Null &&
-                     !MatchesRoadState(em, patch.MoveNodeEntity, expected.MovedNodeState)))
+                if (!tx.InPlaceNetExpected.TryGetValue(entry.Key, out InPlaceNetExpectedState expected))
+                {
+                    conflictReason = $"missing-expected:{entry.Key.Index}";
                     return false;
+                }
+
+                if (!IsAlivePermanent(em, entry.Key) || !em.HasComponent<PrefabRef>(entry.Key) ||
+                    em.HasComponent<Edge>(entry.Key) != expected.EntityState.HasEdge ||
+                    em.HasComponent<NetNode>(entry.Key) != expected.EntityState.IsNode ||
+                    !HasSameOwner(em, expected.EntityState, entry.Key))
+                {
+                    conflictReason = $"entity-dead-or-owner:{entry.Key.Index}";
+                    return false;
+                }
+
+                if (checkFullState && !MatchesRoadState(em, entry.Key, expected.EntityState, allowPostDeleteNodeRotation))
+                {
+                    conflictReason = $"entity-mutated:{entry.Key.Index}";
+                    return false;
+                }
+
+                if (patch.MoveNodeEntity != Entity.Null)
+                {
+                    if (!IsAlivePermanent(em, patch.MoveNodeEntity) || !em.HasComponent<NetNode>(patch.MoveNodeEntity) ||
+                        !HasSameOwner(em, expected.MovedNodeState, patch.MoveNodeEntity))
+                    {
+                        conflictReason = $"move-node-dead:{patch.MoveNodeEntity.Index}";
+                        return false;
+                    }
+                    if (checkFullState && !MatchesRoadState(em, patch.MoveNodeEntity, expected.MovedNodeState, allowPostDeleteNodeRotation))
+                    {
+                        conflictReason = $"move-node-mutated:{patch.MoveNodeEntity.Index}";
+                        return false;
+                    }
+                }
 
                 Entity node = patch.MoveNodeEntity != Entity.Null ? patch.MoveNodeEntity : patch.IsNode ? entry.Key : Entity.Null;
                 if (node == Entity.Null) continue;
@@ -1883,17 +1940,29 @@ namespace MarqueeDelete
                 Entity[] current = ReadLiveNeighborEdges(em, node);
                 if (current == null || expected.Neighbors == null)
                 {
-                    if (current != expected.Neighbors || patch.RequireSingleConnectedEdge) return false;
+                    if (current != expected.Neighbors || patch.RequireSingleConnectedEdge)
+                    {
+                        conflictReason = $"neighbors-null:{node.Index}";
+                        return false;
+                    }
                     continue;
                 }
                 var allowed = new HashSet<Entity>(expected.Neighbors);
-                if (!allowed.IsSupersetOf(current)) return false;
-                if (beforeFirstWrite && !allowed.SetEquals(current)) return false;
+                if (!allowed.IsSupersetOf(current))
+                {
+                    conflictReason = $"foreign-edge-spliced:{node.Index}";
+                    return false;
+                }
+                if (beforeFirstWrite && !allowed.SetEquals(current))
+                {
+                    conflictReason = $"neighbors-changed:{node.Index}";
+                    return false;
+                }
             }
             return true;
         }
 
-        private static bool HasNetMutatedInPlace(EntityManager em, Entity entity, in InPlaceNetRecord before)
+        private static bool HasNetMutatedInPlace(EntityManager em, Entity entity, in InPlaceNetRecord before, bool ignoreNodeRotation = false)
         {
             Entity livePrefab = em.GetComponentData<PrefabRef>(entity).m_Prefab;
             if (livePrefab != before.Prefab)
@@ -1915,6 +1984,13 @@ namespace MarqueeDelete
                 {
                     return true;
                 }
+            }
+
+            bool liveHasRoundabout = em.HasComponent<Roundabout>(entity);
+            if (liveHasRoundabout != before.HasRoundabout ||
+                (liveHasRoundabout && math.abs(em.GetComponentData<Roundabout>(entity).m_Radius - before.RoundaboutRadius) > 0.01f))
+            {
+                return true;
             }
 
             bool liveHasCustomColor = em.HasComponent<NetCustomColorVariation>(entity);
@@ -1965,7 +2041,7 @@ namespace MarqueeDelete
             {
                 NetNode liveNode = em.GetComponentData<NetNode>(entity);
                 if (math.distancesq(liveNode.m_Position, before.NodePosition) > 1e-4f ||
-                    math.abs(math.dot(liveNode.m_Rotation.value, before.NodeRotation.value)) < 0.9999f)
+                    (!ignoreNodeRotation && math.abs(math.dot(liveNode.m_Rotation.value, before.NodeRotation.value)) < 0.9999f))
                 {
                     return true;
                 }
@@ -2192,6 +2268,7 @@ namespace MarqueeDelete
             m_ActiveTx = top;
             m_ActiveMask = effectiveMask;
             m_ActivePaused = false;
+            m_ActivePausedSincePhase0 = false;
             m_ActiveUsingDeletionUndo = false;
             m_ActiveTotalWork = totalWork;
             m_ActiveCompletedWork = 0;
@@ -2223,6 +2300,7 @@ namespace MarqueeDelete
             }
 
             m_ActivePaused = true;
+            m_ActivePausedSincePhase0 = true;
             m_Notice = "UndoPaused";
             if (m_ActiveUsingDeletionUndo && deletionUndo != null)
             {
@@ -2269,6 +2347,7 @@ namespace MarqueeDelete
             m_ActivePhaseIndex = 0;
             m_ActiveMask = UndoAssetMask.All;
             m_ActivePaused = false;
+            m_ActivePausedSincePhase0 = false;
             m_ActiveUsingDeletionUndo = false;
             m_ActiveTotalWork = 0;
             m_ActiveCompletedWork = 0;
@@ -2319,10 +2398,10 @@ namespace MarqueeDelete
 
             GlobalUndoExecutionPhase phase = m_ActivePhases[m_ActivePhaseIndex];
             if ((m_ActivePhaseIndex == 0 || phase == GlobalUndoExecutionPhase.RestoringInPlaceNets) &&
-                !ValidateInPlacePatches(em, m_ActiveTx, beforeFirstWrite: m_ActivePhaseIndex == 0))
+                !ValidateInPlacePatches(em, m_ActiveTx, beforeFirstWrite: m_ActivePhaseIndex == 0, pausedSincePhase0: m_ActivePausedSincePhase0, out string conflictReason))
             {
                 m_ActiveSkippedWork = m_ActiveTotalWork - m_ActiveCompletedWork;
-                MarqueeDeleteToolSystem.AppendStatusLine($"[State: undo-road-conflict, Step: {m_ActiveTx.StepId}, Phase: {phase}]");
+                MarqueeDeleteToolSystem.AppendStatusLine($"[State: undo-road-conflict, Step: {m_ActiveTx.StepId}, Phase: {phase}, Reason: {conflictReason}]");
                 FailActiveReplay(deletionUndo, "UndoRoadConflict");
                 completed = true;
                 return true;
@@ -2332,7 +2411,7 @@ namespace MarqueeDelete
             {
                 case GlobalUndoExecutionPhase.DeletingCreated:
                 {
-                    ExecuteDeleteCreatedPhase(em, barrier.CreateCommandBuffer(), m_ActiveTx, m_PendingInPlaceRefreshNetPositions, out int submitted, out int skipped);
+                    ExecuteDeleteCreatedPhase(em, barrier.CreateCommandBuffer(), m_ActiveTx, Remaps, m_PendingInPlaceRefreshNetPositions, out int submitted, out int skipped);
                     m_ActiveCompletedWork += submitted;
                     m_ActiveSkippedWork += skipped;
                     m_ActivePhaseIndex++;
@@ -2521,6 +2600,7 @@ namespace MarqueeDelete
             EntityManager em,
             EntityCommandBuffer ecb,
             GlobalUndoTransaction tx,
+            EntityRemapTable remaps,
             List<float3> refreshNetPositions,
             out int submitted,
             out int skipped)
@@ -2532,7 +2612,7 @@ namespace MarqueeDelete
             for (int i = 0; i < tx.CreatedEntities.Count; i++)
             {
                 CreatedEntityRecord rec = tx.CreatedEntities[i];
-                Entity target = rec.Entity;
+                Entity target = remaps != null ? remaps.Resolve(em, rec.Entity, rec.Prefab) : rec.Entity;
                 if (target == Entity.Null || !em.Exists(target) || em.HasComponent<Deleted>(target) ||
                     em.HasComponent<Temp>(target) || IsHardProtected(em, target))
                 {
@@ -2541,9 +2621,10 @@ namespace MarqueeDelete
                     continue;
                 }
 
+                Entity expectedOwner = remaps != null ? remaps.Resolve(em, rec.OwnerEntity, Entity.Null) : rec.OwnerEntity;
                 bool hasOwner = em.HasComponent<Owner>(target);
                 if (hasOwner != rec.HasOwner ||
-                    (hasOwner && em.GetComponentData<Owner>(target).m_Owner != rec.OwnerEntity) ||
+                    (hasOwner && em.GetComponentData<Owner>(target).m_Owner != expectedOwner) ||
                     (rec.Prefab != Entity.Null && (!em.HasComponent<PrefabRef>(target) ||
                         em.GetComponentData<PrefabRef>(target).m_Prefab != rec.Prefab)))
                 {
@@ -2552,10 +2633,10 @@ namespace MarqueeDelete
                 }
 
                 liveRoots.Add(target);
-                if (rec.HasOwner && rec.OwnerEntity != Entity.Null &&
-                    em.Exists(rec.OwnerEntity) && !em.HasComponent<Deleted>(rec.OwnerEntity))
+                if (rec.HasOwner && expectedOwner != Entity.Null &&
+                    em.Exists(expectedOwner) && !em.HasComponent<Deleted>(expectedOwner))
                 {
-                    parentOwnersToRefresh.Add(rec.OwnerEntity);
+                    parentOwnersToRefresh.Add(expectedOwner);
                 }
             }
 
@@ -2729,6 +2810,22 @@ namespace MarqueeDelete
                         ecb.RemoveComponent<Upgraded>(moveNode);
                     }
 
+                    if (rec.TargetNodeHasRoundabout)
+                    {
+                        if (em.HasComponent<Roundabout>(moveNode))
+                        {
+                            ecb.SetComponent(moveNode, new Roundabout { m_Radius = rec.TargetNodeRoundaboutRadius });
+                        }
+                        else
+                        {
+                            ecb.AddComponent(moveNode, new Roundabout { m_Radius = rec.TargetNodeRoundaboutRadius });
+                        }
+                    }
+                    else if (em.HasComponent<Roundabout>(moveNode))
+                    {
+                        ecb.RemoveComponent<Roundabout>(moveNode);
+                    }
+
                     if (rec.TargetNodeHasElevation)
                     {
                         if (em.HasComponent<NetElevation>(moveNode))
@@ -2767,6 +2864,22 @@ namespace MarqueeDelete
                 else if (em.HasComponent<Upgraded>(e))
                 {
                     ecb.RemoveComponent<Upgraded>(e);
+                }
+
+                if (rec.HasRoundabout)
+                {
+                    if (em.HasComponent<Roundabout>(e))
+                    {
+                        ecb.SetComponent(e, new Roundabout { m_Radius = rec.RoundaboutRadius });
+                    }
+                    else
+                    {
+                        ecb.AddComponent(e, new Roundabout { m_Radius = rec.RoundaboutRadius });
+                    }
+                }
+                else if (em.HasComponent<Roundabout>(e))
+                {
+                    ecb.RemoveComponent<Roundabout>(e);
                 }
 
                 if (rec.HasCustomColor)
@@ -3279,6 +3392,12 @@ namespace MarqueeDelete
                 return;
             }
 
+            MarqueeDeleteUndoSystem undoSys = World.GetExistingSystemManaged<MarqueeDeleteUndoSystem>();
+            if (undoSys != null && undoSys.IsSuppressingGlobalCapture)
+            {
+                return;
+            }
+
             if ((m_ToolSystem.actionMode & GameMode.GameOrEditor) == 0 || m_ToolSystem.activeTool == null)
             {
                 return;
@@ -3324,6 +3443,12 @@ namespace MarqueeDelete
         protected override void OnUpdate()
         {
             if (!Mod.RuntimeActive || m_MarqueeTool == null)
+            {
+                return;
+            }
+
+            MarqueeDeleteUndoSystem undoSys = World.GetExistingSystemManaged<MarqueeDeleteUndoSystem>();
+            if (undoSys != null && undoSys.IsSuppressingGlobalCapture)
             {
                 return;
             }

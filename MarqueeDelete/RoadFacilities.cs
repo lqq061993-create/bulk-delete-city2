@@ -42,14 +42,16 @@ namespace MarqueeDelete
             CompositionFlags.General.Tunnel | CompositionFlags.General.LevelCrossing |
             CompositionFlags.General.Roundabout | CompositionFlags.General.DeadEnd;
 
-        internal static SelectionResult Collect(World world, EntityManager em, in MarqueeShapeXZ shape, RoadFacilityMode mode)
+        internal static SelectionResult Collect(World world, EntityManager em, in MarqueeShapeXZ shape, RoadFacilityMode mode,
+            int previewCandidateLimit = 0)
         {
             var result = CreateResult(in shape, mode);
             var search = world.GetExistingSystemManaged<Game.Net.SearchSystem>();
             if (search == null || !shape.IsUsable()) return result;
             var tree = search.GetNetSearchTree(true, out JobHandle deps);
             deps.Complete();
-            var iterator = new FacilityIterator(em, result);
+            int limit = previewCandidateLimit > 0 ? previewCandidateLimit : int.MaxValue;
+            var iterator = new FacilityIterator(em, result, limit);
             tree.Iterate(ref iterator);
             search.AddNetSearchTreeReader(default(JobHandle));
             return result;
@@ -257,20 +259,27 @@ namespace MarqueeDelete
             private readonly EntityManager m_EntityManager;
             private readonly SelectionResult m_Result;
             private readonly HashSet<Entity> m_Seen;
+            private readonly int m_CandidateLimit;
 
-            internal FacilityIterator(EntityManager entityManager, SelectionResult result)
+            internal FacilityIterator(EntityManager entityManager, SelectionResult result, int candidateLimit)
             {
                 m_EntityManager = entityManager;
                 m_Result = result;
                 m_Seen = new HashSet<Entity>();
+                m_CandidateLimit = candidateLimit;
             }
 
             public bool Intersect(QuadTreeBoundsXZ bounds) =>
+                m_Result.RawHits < m_CandidateLimit &&
                 m_Result.Shape.IntersectsAabb(bounds.m_Bounds.min.x, bounds.m_Bounds.max.x,
                     bounds.m_Bounds.min.z, bounds.m_Bounds.max.z);
 
             public void Iterate(QuadTreeBoundsXZ bounds, Entity entity)
             {
+                if (m_Result.RawHits >= m_CandidateLimit) return;
+                m_Result.RawHits++;
+                if (m_Result.RawHits == m_CandidateLimit && m_CandidateLimit != int.MaxValue)
+                    m_Result.PreviewLimited = true;
                 if (Intersect(bounds) && m_Seen.Add(entity) &&
                     TryResolve(m_EntityManager, entity, in m_Result.Shape, m_Result.FacilityMode, out var target))
                     AddTarget(m_Result, in target);

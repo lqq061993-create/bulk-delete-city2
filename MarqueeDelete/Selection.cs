@@ -60,8 +60,11 @@ namespace MarqueeDelete
         public int CascadeTotalCount => Plan?.Affected.Count ?? 0;
         public MarqueeShapeXZ Shape;
 
-        public int Count => FacilityTargets == null ? Entities.Count : Breakdown.Networks;
+        public int Count => FacilityTargets == null ? Items.Count : Breakdown.Networks;
         public int EffectiveCount => System.Math.Max(Count, CascadeTotalCount);
+
+        internal bool ContainsItem(Entity entity) =>
+            Entities.Contains(entity) || (DeferredNodes?.Contains(entity) == true && Plan?.Submitted.Contains(entity) == true);
 
         internal bool HasRetainedEdits =>
             MarqueePointerLogic.ShouldRetainFilteredSelection(Count, Shape.IsUsable(), ManuallyAdded.Count);
@@ -527,7 +530,7 @@ namespace MarqueeDelete
 
         internal static SelectionResult Revalidate(World world, EntityManager em, SelectionResult locked,
             IReadOnlyList<SelectedEntityItem> items, SelectionFilterMask mask, SafetyOptions safety, bool underground,
-            IReadOnlyCollection<Entity> deferredNodes = null)
+            IReadOnlyCollection<Entity> deferredNodes = null, bool forBatch = false)
         {
             var result = new SelectionResult { Shape = locked.Shape, Safety = safety };
             foreach (Entity ex in locked.ManuallyExcluded)
@@ -555,16 +558,15 @@ namespace MarqueeDelete
                     if (SelectionClassifier.Evaluate(in snapshot, mask, in safety, underground, out var category) != FilterSkipReason.Accepted)
                         continue;
 
-                    if (!result.ManuallyAdded.Contains(item.Entity))
-                    {
-                        if ((em.HasComponent<Transform>(item.Entity) || em.HasComponent<Curve>(item.Entity) ||
-                             em.HasComponent<Game.Net.Node>(item.Entity)) &&
-                            !MatchesEntityGeometry(em, item.Entity, in locked.Shape, default(QuadTreeBoundsXZ), in snapshot))
-                            continue;
-
-                        if (em.HasComponent<Area>(item.Entity) && !MatchesAreaGeometry(em, item.Entity, in locked.Shape))
-                            continue;
-                    }
+                    // Removing an adjacent road can regenerate the edge strip near the boundary.
+                    // During a confirmed run the same edge and prefab retain their approval.
+                    bool approvedEdge = forBatch && item.Category == SelectionCategory.Network &&
+                        category == SelectionCategory.Network && locked.Plan?.Submitted.Contains(item.Entity) == true &&
+                        em.HasComponent<Edge>(item.Entity) && em.HasComponent<PrefabRef>(item.Entity) &&
+                        em.GetComponentData<PrefabRef>(item.Entity).m_Prefab == item.Prefab;
+                    if (!approvedEdge && !result.ManuallyAdded.Contains(item.Entity) &&
+                        !MatchesCurrentGeometry(em, item.Entity, in locked.Shape, in snapshot))
+                        continue;
                     AddItem(em, result, item.Entity, category, in snapshot);
                 }
             }
@@ -572,7 +574,7 @@ namespace MarqueeDelete
             {
                 ReleaseTerrainReader(world, hasTerrain);
             }
-            PlanWithDeferredNodes(em, result, deferredNodes);
+            PlanWithDeferredNodes(em, result, locked.Plan, deferredNodes, recordApprovals: !forBatch);
             return result;
         }
 
@@ -655,37 +657,29 @@ namespace MarqueeDelete
                 next.Breakdown.Add(item.Category, item.ZoneType, item.ImportantKind);
             }
 
-            PlanWithDeferredNodes(em, next, source.DeferredNodes);
+            PlanWithDeferredNodes(em, next, source.Plan, source.DeferredNodes);
             return next;
         }
 
-        private static void PlanWithDeferredNodes(EntityManager em, SelectionResult result, IReadOnlyCollection<Entity> deferredNodes)
+        private static void PlanWithDeferredNodes(EntityManager em, SelectionResult result, DeletionPlan reviewed,
+            IReadOnlyCollection<Entity> deferredNodes, bool recordApprovals = true)
         {
             if (deferredNodes == null || deferredNodes.Count == 0)
             {
-                BuildDeletionPlan(em, result);
+                BuildDeletionPlan(em, result, recordApprovals: recordApprovals);
                 return;
             }
 
             result.BrushCollection = null;
+            result.DeferredNodes = new HashSet<Entity>(deferredNodes);
+            BuildDeletionPlan(em, result, reviewed, result.DeferredNodes, recordApprovals);
 
-            var nodes = new HashSet<Entity>();
-            foreach (Entity node in deferredNodes)
+            var roots = new HashSet<Entity>(result.Entities);
+            foreach (Entity node in EntityOrder.Sorted(result.DeferredNodes))
             {
-                if (!result.ManuallyExcluded.Contains(node) && em.Exists(node) &&
-                    em.HasComponent<Game.Net.Node>(node) && !em.HasComponent<Deleted>(node) && nodes.Add(node))
-                    result.Entities.Add(node);
-            }
-
-            BuildDeletionPlan(em, result);
-            result.Entities.RemoveAll(nodes.Contains);
-            result.DeferredNodes = nodes;
-
-            foreach (Entity node in nodes)
-            {
-                if (!result.Plan.Submitted.Contains(node)) continue;
+                if (!result.Plan.Submitted.Contains(node) || roots.Contains(node)) continue;
                 var snapshot = BuildSnapshot(em, node);
-                AddItem(em, result, node, SelectionCategory.Network, in snapshot);
+                AddItem(em, result, node, SelectionCategory.Network, in snapshot, result.Plan.Roots.Contains(node));
             }
         }
 
@@ -751,7 +745,7 @@ namespace MarqueeDelete
                     break;
                 }
 
-                if (em.HasComponent<Owner>(curr))
+                if (HasSelectionOwner(em, curr))
                 {
                     Entity owner = em.GetComponentData<Owner>(curr).m_Owner;
                     if (owner != Entity.Null && owner != curr && em.Exists(owner) && !IsProtectedArea(em, owner))
@@ -760,7 +754,7 @@ namespace MarqueeDelete
                         continue;
                     }
                 }
-                else if (!IsBuilding(em, curr) && !IsFenceEntity(em, curr) && em.HasComponent<Attached>(curr))
+                else if (!IsBuilding(em, curr) && !IsFenceEntity(em, curr) && HasSelectionAttachment(em, curr))
                 {
                     Entity parent = em.GetComponentData<Attached>(curr).m_Parent;
                     if (parent != Entity.Null && parent != curr && em.Exists(parent))
@@ -1180,10 +1174,12 @@ namespace MarqueeDelete
             return matchedCount > 0 ? next : current;
         }
 
-        private static void BuildDeletionPlan(EntityManager em, SelectionResult result)
+        private static void BuildDeletionPlan(EntityManager em, SelectionResult result,
+            DeletionPlan reviewed = null, IReadOnlyCollection<Entity> deferredNodes = null, bool recordApprovals = true)
         {
             HashSet<Entity> culledRoots = result.ManuallyExcluded.Count > 0 ? new HashSet<Entity>() : null;
-            result.Plan = Cascade.PlanExcluding(em, result.Entities, result.ManuallyExcluded, culledRoots);
+            result.Plan = Cascade.PlanExcluding(em, result.Entities, result.ManuallyExcluded, culledRoots,
+                reviewed, deferredNodes, recordApprovals);
             if (culledRoots != null && culledRoots.Count > 0)
             {
                 for (int i = result.Entities.Count - 1; i >= 0; i--)
@@ -1280,12 +1276,29 @@ namespace MarqueeDelete
             em.HasComponent<Moving>(entity) || em.HasComponent<Vehicle>(entity) ||
             em.HasComponent<Creature>(entity);
 
+        private static bool IsNetworkEntity(EntityManager em, Entity entity) =>
+            em.HasComponent<Edge>(entity) || em.HasComponent<Game.Net.Node>(entity);
+
+        private static bool IsLiveParent(EntityManager em, Entity parent) =>
+            parent != Entity.Null && em.Exists(parent) && !em.HasComponent<Deleted>(parent);
+
+        private static bool HasSelectionOwner(EntityManager em, Entity entity) =>
+            em.HasComponent<Owner>(entity) &&
+            (!IsNetworkEntity(em, entity) || IsLiveParent(em, em.GetComponentData<Owner>(entity).m_Owner));
+
+        private static bool HasSelectionAttachment(EntityManager em, Entity entity)
+        {
+            if (!em.HasComponent<Attached>(entity)) return false;
+            Entity parent = em.GetComponentData<Attached>(entity).m_Parent;
+            return parent != Entity.Null && (!IsNetworkEntity(em, entity) || IsLiveParent(em, parent));
+        }
+
         private static bool IsOutsideConnection(EntityManager em, Entity entity) =>
             em.HasComponent<Game.Objects.OutsideConnection>(entity) || em.HasComponent<Game.Net.OutsideConnection>(entity) ||
             em.HasComponent<Game.Objects.ElectricityOutsideConnection>(entity) || em.HasComponent<Game.Objects.WaterPipeOutsideConnection>(entity);
 
         private static void AddItem(EntityManager em, SelectionResult result, Entity entity,
-            SelectionCategory category, in EntityFlagsSnapshot snapshot)
+            SelectionCategory category, in EntityFlagsSnapshot snapshot, bool directlySelected = true)
         {
             float2 footprint = category == SelectionCategory.Building
                 ? new float2(math.max(1f, snapshot.FootprintWidth), math.max(1f, snapshot.FootprintDepth))
@@ -1294,7 +1307,7 @@ namespace MarqueeDelete
                 ? em.GetComponentData<PrefabRef>(entity).m_Prefab
                 : Entity.Null;
 
-            result.Entities.Add(entity);
+            if (directlySelected) result.Entities.Add(entity);
             result.Items.Add(new SelectedEntityItem
             {
                 Entity = entity,
@@ -1325,12 +1338,6 @@ namespace MarqueeDelete
                 return new EntityFlagsSnapshot { IsNull = true };
             }
 
-            bool hasAttachedParent = false;
-            if (em.HasComponent<Attached>(entity))
-            {
-                hasAttachedParent = em.GetComponentData<Attached>(entity).m_Parent != Entity.Null;
-            }
-
             bool isBuilding = IsBuilding(em, entity);
 
             BuildingZoneType zoneType = BuildingZoneType.None;
@@ -1341,7 +1348,7 @@ namespace MarqueeDelete
                 ResolveBuildingMeta(em, entity, out zoneType, out importantKind, out footprintXZ);
             }
 
-            bool isNetwork = em.HasComponent<Edge>(entity) || em.HasComponent<Game.Net.Node>(entity);
+            bool isNetwork = IsNetworkEntity(em, entity);
             NetworkSubKind networkKind = isNetwork ? ResolveNetworkSubKind(em, entity) : NetworkSubKind.None;
             bool isMoving =
                 em.HasComponent<Moving>(entity) ||
@@ -1365,8 +1372,8 @@ namespace MarqueeDelete
                 IsPlaceholder = em.HasComponent<Placeholder>(entity),
                 IsMarker = em.HasComponent<Game.Objects.Marker>(entity) || em.HasComponent<Game.Net.Marker>(entity),
 
-                HasOwner = em.HasComponent<Owner>(entity),
-                HasAttachedParent = hasAttachedParent,
+                HasOwner = HasSelectionOwner(em, entity),
+                HasAttachedParent = HasSelectionAttachment(em, entity),
 
                 IsMapTile = em.HasComponent<MapTile>(entity),
                 IsDistrict = em.HasComponent<District>(entity),
@@ -1820,14 +1827,14 @@ namespace MarqueeDelete
                 return false;
             }
 
-            if (em.HasComponent<Owner>(item))
+            if (HasSelectionOwner(em, item))
             {
                 return true;
             }
 
             bool isBuilding = !isNetTree && IsBuilding(em, item);
             if (!isBuilding && !(isNetTree && IsFenceEntity(em, item)) &&
-                em.HasComponent<Attached>(item) && em.GetComponentData<Attached>(item).m_Parent != Entity.Null)
+                HasSelectionAttachment(em, item))
             {
                 return true;
             }

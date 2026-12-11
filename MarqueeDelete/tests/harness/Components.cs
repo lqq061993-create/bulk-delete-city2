@@ -80,10 +80,35 @@ namespace Game.Net
         NoAutoElevation = 1073741824,
     }
 
+    [Flags]
+    public enum Layer : uint
+    {
+        None = 0,
+        Road = 1,
+        PowerLineLow = 2,
+        PowerLineHigh = 4,
+        WaterPipe = 8,
+        SewagePipe = 16,
+        StormwaterPipe = 32,
+        TrainTrack = 64,
+        Pathway = 128,
+        Waterway = 256,
+        Taxiway = 512,
+        TramTrack = 1024,
+        SubwayTrack = 2048,
+        Fence = 4096,
+        MarkerPathway = 8192,
+        MarkerTaxiway = 16384,
+        PublicTransportRoad = 32768,
+        LaneEditor = 65536,
+        All = uint.MaxValue,
+    }
+
     public struct Node : IComponentData { public float3 m_Position; public quaternion m_Rotation; }
     public struct Edge : IComponentData { public Entity m_Start; public Entity m_End; }
     public struct Curve : IComponentData { public Colossal.Mathematics.Bezier4x3 m_Bezier; public float m_Length; }
     public struct Elevation : IComponentData { public float2 m_Elevation; }
+    public struct Roundabout : IComponentData { public float m_Radius; }
     public struct SubLane : IBufferElementData { public Entity m_SubLane; public PathMethod m_PathMethods; }
     public struct SubNet : IBufferElementData { public Entity m_SubNet; }
     public struct ConnectedEdge : IBufferElementData { public Entity m_Edge; }
@@ -216,7 +241,7 @@ namespace Game.Prefabs
     }
 
     public struct PrefabRef : IComponentData { public Entity m_Prefab; }
-    public struct NetData : IComponentData { }
+    public struct NetData : IComponentData { public Game.Net.Layer m_ConnectLayers; }
     public struct NetGeometryData : IComponentData { public Game.Net.GeometryFlags m_Flags; }
     public struct ObjectData : IComponentData { public EntityArchetype m_Archetype; }
     [Flags]
@@ -425,6 +450,12 @@ namespace Game.Simulation
         }
 
         public void TerrainWillChangeFromBrush(Colossal.Mathematics.Bounds2 bounds) { }
+    }
+
+    public static class TerrainUtils
+    {
+        public static float SampleHeight(ref TerrainHeightData data, float3 worldPosition) =>
+            data.Sample(worldPosition);
     }
 
     public static class WaterUtils
@@ -643,11 +674,15 @@ namespace Game.Tools
         }
     }
 
+    public struct Warning : IComponentData { }
+    public struct Error : IComponentData { }
+
     public class ToolBaseSystem
     {
         public string toolID = "Net Tool";
         public bool brushing;
-        public ApplyMode applyMode;
+        public ApplyMode applyMode { get; protected set; }
+        public void SetApplyModeForTest(ApplyMode mode) => applyMode = mode;
     }
 
     public sealed class ToolSystem
@@ -655,6 +690,7 @@ namespace Game.Tools
         public ToolBaseSystem activeTool;
         public Game.GameMode actionMode = Game.GameMode.Game;
         public ApplyMode applyMode;
+        public void RequireFullUpdate() { }
     }
 
     public sealed class ApplyObjectsSystem { }

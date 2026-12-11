@@ -134,8 +134,23 @@ namespace Unity.Entities
             Exists(e) && m_Data[e].ContainsKey(typeof(T));
         public T GetComponentData<T>(Entity e) where T : struct, IComponentData => (T)m_Data[e][typeof(T)];
         public void Set<T>(Entity e, T value) where T : struct, IComponentData => m_Data[e][typeof(T)] = value;
+        public void SetComponentData<T>(Entity e, T value) where T : struct, IComponentData => m_Data[e][typeof(T)] = value;
         public void AddComponentData<T>(Entity e, T value) where T : struct, IComponentData => m_Data[e][typeof(T)] = value;
         public void RemoveComponent<T>(Entity e) where T : struct, IComponentData => m_Data[e].Remove(typeof(T));
+        public void AddComponent<T>(EntityQuery query) where T : struct, IComponentData
+        {
+            using (var entities = query.ToEntityArray(Unity.Collections.Allocator.Temp))
+            {
+                for (int i = 0; i < entities.Length; i++) m_Data[entities[i]][typeof(T)] = default(T);
+            }
+        }
+        public void RemoveComponent<T>(EntityQuery query) where T : struct, IComponentData
+        {
+            using (var entities = query.ToEntityArray(Unity.Collections.Allocator.Temp))
+            {
+                for (int i = 0; i < entities.Length; i++) m_Data[entities[i]].Remove(typeof(T));
+            }
+        }
         public bool HasBuffer<T>(Entity e) where T : struct, IBufferElementData =>
             Exists(e) && m_Data[e].ContainsKey(typeof(DynamicBuffer<T>));
         public DynamicBuffer<T> GetBuffer<T>(Entity e, bool isReadOnly = false) where T : struct, IBufferElementData =>
@@ -379,8 +394,14 @@ namespace MarqueeDelete
         public static void AppendStatusLine(string line) { StatusLines.Add(line); }
         public static readonly System.Collections.Generic.List<string> StatusLines = new System.Collections.Generic.List<string>();
         public bool HasActiveUndo { get; set; }
+        public bool HasPendingUndoRemaps { get; set; }
         public Action<Game.Tools.ToolOutputBarrier> OnTickUndo;
         public void TickUndo(Game.Tools.ToolOutputBarrier barrier) { OnTickUndo?.Invoke(barrier); }
+        public void TickUndo(Game.Tools.ToolOutputBarrier barrier, bool allowTempBuildingMode, out bool tempBuildingEmitted)
+        {
+            tempBuildingEmitted = false;
+            OnTickUndo?.Invoke(barrier);
+        }
         public void OnGlobalUndoPreApply(
             Game.Tools.ToolSystem toolSystem,
             Game.Simulation.TerrainSystem terrainSystem,

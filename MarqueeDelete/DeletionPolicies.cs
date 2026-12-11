@@ -23,6 +23,19 @@ namespace MarqueeDelete
         internal const int MinBatchLength = 1;
         internal const int DefaultBudgetMs = 8;
 
+        internal static int FitImpact(IReadOnlyList<int> impact, int first, int count, int limit)
+        {
+            if (impact == null || first < 0 || count <= 0) return count;
+            int remaining = limit;
+            for (int i = 0; i < count && first + i < impact.Count; i++)
+            {
+                int cost = Math.Max(1, impact[first + i]);
+                if (cost > remaining) return Math.Max(1, i);
+                remaining -= cost;
+            }
+            return count;
+        }
+
         internal static int NarrowCandidate(int length, bool exceedsImpact, bool needsReview) =>
             length > 1 && (exceedsImpact || needsReview) ? length / 2 : length;
 

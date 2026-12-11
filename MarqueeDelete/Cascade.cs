@@ -67,6 +67,20 @@ namespace MarqueeDelete
         internal int Count => Members.Count;
     }
 
+    internal sealed class DeferredNodeProvenance
+    {
+        internal readonly Entity Node;
+        internal readonly bool IndependentlySelected;
+        internal readonly IReadOnlyCollection<Entity> ApprovingHosts;
+
+        internal DeferredNodeProvenance(Entity node, bool independentlySelected, HashSet<Entity> approvingHosts)
+        {
+            Node = node;
+            IndependentlySelected = independentlySelected;
+            ApprovingHosts = approvingHosts;
+        }
+    }
+
     internal sealed class DeletionPlan
     {
         internal readonly HashSet<Entity> Roots;
@@ -74,6 +88,8 @@ namespace MarqueeDelete
         internal readonly HashSet<Entity> Neighbors;
         internal readonly HashSet<Entity> Affected;
         internal readonly HashSet<Entity> StructuralAffected;
+        internal readonly IReadOnlyDictionary<Entity, DeferredNodeProvenance> DeferredNodes;
+        internal readonly List<Entity> SubmittedNodes;
         private readonly Dictionary<Entity, Entity> m_GeneratedChildOwners;
 
         // NOTE: only the five-argument constructor is defined on purpose.
@@ -87,7 +103,9 @@ namespace MarqueeDelete
             HashSet<Entity> neighbors,
             HashSet<Entity> affected,
             HashSet<Entity> structuralAffected,
-            Dictionary<Entity, Entity> generatedChildOwners = null)
+            Dictionary<Entity, Entity> generatedChildOwners = null,
+            Dictionary<Entity, DeferredNodeProvenance> deferredNodes = null,
+            List<Entity> submittedNodes = null)
         {
             Roots = roots ?? submitted;
             Submitted = submitted;
@@ -95,6 +113,8 @@ namespace MarqueeDelete
             Affected = affected;
             StructuralAffected = structuralAffected;
             m_GeneratedChildOwners = generatedChildOwners;
+            DeferredNodes = deferredNodes;
+            SubmittedNodes = submittedNodes;
         }
 
         internal bool Expands(DeletionPlan reviewed) =>
@@ -113,7 +133,9 @@ namespace MarqueeDelete
             TryFindUnapprovedTarget(StructuralAffected, reviewed.StructuralAffected, reviewed, out target);
 
         internal bool ChangesConfirmation(DeletionPlan reviewed) =>
-            ExpandsConfirmation(reviewed) ||
+            ExpandsConfirmation(reviewed) || LosesStructuralApproval(reviewed);
+
+        internal bool LosesStructuralApproval(DeletionPlan reviewed) =>
             reviewed.TryFindUnapprovedTarget(reviewed.StructuralAffected, StructuralAffected, this, out _);
 
         private bool TryFindUnapprovedTarget(
@@ -231,54 +253,54 @@ namespace MarqueeDelete
             EntityManager em,
             List<Entity> roots,
             HashSet<Entity> excluded,
-            HashSet<Entity> culledRoots = null)
+            HashSet<Entity> culledRoots = null,
+            DeletionPlan reviewed = null,
+            IReadOnlyCollection<Entity> deferredNodes = null,
+            bool recordApprovals = true)
         {
-            if (roots == null || roots.Count == 0)
-            {
-                return Plan(em, System.Array.Empty<Entity>());
-            }
-
+            Dictionary<Entity, DeferredNodeProvenance> deferred = PendingNodeApprovals(reviewed, deferredNodes);
             if (excluded == null || excluded.Count == 0)
             {
-                return Plan(em, roots);
+                return Plan(em, roots, excluded, deferred, recordApprovals: recordApprovals);
             }
 
-            var surviving = new List<Entity>(roots.Count);
-            for (int i = 0; i < roots.Count; i++)
+            var surviving = new List<Entity>(roots?.Count ?? 0);
+            if (roots != null)
             {
-                Entity root = roots[i];
-                if (root == Entity.Null)
+                for (int i = 0; i < roots.Count; i++)
                 {
-                    continue;
+                    Entity root = roots[i];
+                    if (root == Entity.Null) continue;
+                    if (excluded.Contains(root)) culledRoots?.Add(root);
+                    else surviving.Add(root);
                 }
-
-                if (excluded.Contains(root))
-                {
-                    culledRoots?.Add(root);
-                    continue;
-                }
-
-                surviving.Add(root);
             }
 
             surviving.Sort(EntityOrder.ByIndex);
-            DeletionPlan plan = Plan(em, surviving);
-            if (surviving.Count == 0 || !Overlaps(plan.Affected, excluded))
+            DeletionPlan plan = Plan(em, surviving, excluded, deferred, recordApprovals: recordApprovals);
+            if (!Overlaps(plan.Affected, excluded))
             {
                 return plan;
             }
 
-            int maxIterations = surviving.Count;
-            var singleRoot = new Entity[1];
-            var roundCulled = new HashSet<Entity>();
-            for (int iter = 0; iter < maxIterations && surviving.Count > 0 && Overlaps(plan.Affected, excluded); iter++)
+            // A deferred node can bring a descendant back just as a direct root can. Recheck
+            // both kinds of target and keep independent work that doesn't affect the exclusion.
+            var candidates = new List<(Entity Entity, bool Deferred)>(surviving.Count + (deferred?.Count ?? 0));
+            foreach (Entity root in surviving) candidates.Add((root, false));
+            if (deferred != null)
+            {
+                foreach (Entity node in EntityOrder.Sorted(deferred.Keys)) candidates.Add((node, true));
+            }
+
+            var singleTarget = new (Entity Entity, bool Deferred)[1];
+            var roundCulled = new HashSet<(Entity Entity, bool Deferred)>();
+            while (candidates.Count > 0 && Overlaps(plan.Affected, excluded))
             {
                 roundCulled.Clear();
-                for (int i = 0; i < surviving.Count; i++)
+                foreach (var candidate in candidates)
                 {
-                    Entity candidate = surviving[i];
-                    singleRoot[0] = candidate;
-                    DeletionPlan singlePlan = Plan(em, singleRoot);
+                    singleTarget[0] = candidate;
+                    DeletionPlan singlePlan = PlanCandidateSubset(em, singleTarget, excluded, deferred, recordApprovals: false);
                     if (Overlaps(singlePlan.Affected, excluded))
                     {
                         roundCulled.Add(candidate);
@@ -287,24 +309,36 @@ namespace MarqueeDelete
 
                 if (roundCulled.Count == 0)
                 {
-                    int culpritIndex = FindJointCulpritIndex(em, surviving, excluded);
-                    roundCulled.Add(surviving[culpritIndex]);
+                    int culpritIndex = FindJointCulpritIndex(em, candidates, excluded, deferred);
+                    roundCulled.Add(candidates[culpritIndex]);
                 }
 
-                for (int i = surviving.Count - 1; i >= 0; i--)
+                for (int i = candidates.Count - 1; i >= 0; i--)
                 {
-                    Entity item = surviving[i];
-                    if (roundCulled.Contains(item))
-                    {
-                        culledRoots?.Add(item);
-                        surviving.RemoveAt(i);
-                    }
+                    var item = candidates[i];
+                    if (!roundCulled.Contains(item)) continue;
+                    if (!item.Deferred) culledRoots?.Add(item.Entity);
+                    candidates.RemoveAt(i);
                 }
 
-                plan = Plan(em, surviving);
+                plan = PlanCandidateSubset(em, candidates, excluded, deferred, recordApprovals);
             }
 
             return plan;
+        }
+
+        private static DeletionPlan PlanCandidateSubset(EntityManager em,
+            IReadOnlyList<(Entity Entity, bool Deferred)> candidates, HashSet<Entity> excluded,
+            Dictionary<Entity, DeferredNodeProvenance> deferred, bool recordApprovals)
+        {
+            var roots = new List<Entity>();
+            var carried = deferred == null ? null : new HashSet<Entity>();
+            foreach (var candidate in candidates)
+            {
+                if (candidate.Deferred) carried.Add(candidate.Entity);
+                else roots.Add(candidate.Entity);
+            }
+            return Plan(em, roots, excluded, deferred, carried, recordApprovals);
         }
 
         private static bool Overlaps(HashSet<Entity> affected, HashSet<Entity> excluded)
@@ -327,15 +361,17 @@ namespace MarqueeDelete
 
         private static int FindJointCulpritIndex(
             EntityManager em,
-            List<Entity> surviving,
-            HashSet<Entity> excluded)
+            List<(Entity Entity, bool Deferred)> candidates,
+            HashSet<Entity> excluded,
+            Dictionary<Entity, DeferredNodeProvenance> deferred)
         {
             int low = 0;
-            int high = surviving.Count - 1;
+            int high = candidates.Count - 1;
             while (low < high)
             {
                 int mid = low + ((high - low) / 2);
-                DeletionPlan prefixPlan = Plan(em, surviving.GetRange(0, mid + 1));
+                DeletionPlan prefixPlan = PlanCandidateSubset(em, candidates.GetRange(0, mid + 1), excluded, deferred,
+                    recordApprovals: false);
                 if (Overlaps(prefixPlan.Affected, excluded))
                 {
                     high = mid;
@@ -349,7 +385,12 @@ namespace MarqueeDelete
             return low;
         }
 
-        internal static DeletionPlan Plan(EntityManager em, IReadOnlyList<Entity> roots)
+        internal static DeletionPlan Plan(EntityManager em, IReadOnlyList<Entity> roots) =>
+            Plan(em, roots, null, null);
+
+        private static DeletionPlan Plan(EntityManager em, IReadOnlyList<Entity> roots,
+            HashSet<Entity> excluded, Dictionary<Entity, DeferredNodeProvenance> deferred,
+            IReadOnlyCollection<Entity> carried = null, bool recordApprovals = true)
         {
             // The game expands owned networks and lanes in PostTool and Modification.
             // The closure below is monotone, so the submitted set does not depend on the order the
@@ -370,22 +411,40 @@ namespace MarqueeDelete
                 for (int i = 0; i < layout.Length; i++)
                     EnqueueIfEligible(em, layout[i].m_Vehicle, toDelete, queue);
             }
-            var selectedNodes = new List<Entity>();
-            List<Entity> plannedOrder = EntityOrder.Sorted(toDelete);
-            for (int i = 0; i < plannedOrder.Count; i++)
+            var independentNodes = new HashSet<Entity>();
+            foreach (Entity entity in toDelete)
             {
-                if (em.HasComponent<Game.Net.Node>(plannedOrder[i])) selectedNodes.Add(plannedOrder[i]);
+                if (em.HasComponent<Game.Net.Node>(entity)) independentNodes.Add(entity);
             }
-            foreach (Entity node in selectedNodes) toDelete.Remove(node);
+            toDelete.ExceptWith(independentNodes);
 
-            var affected = EstimateAffected(em, toDelete, selectedNodes, out HashSet<Entity> structuralAffected,
-                out Dictionary<Entity, Entity> generatedChildOwners);
-            var protectedNodes = new List<Entity>();
-            for (int i = 0; i < selectedNodes.Count; i++)
+            var nodeCandidates = new HashSet<Entity>(independentNodes);
+            if (deferred != null)
             {
-                Entity node = selectedNodes[i];
-                if (affected.Contains(node)) toDelete.Add(node);
-                else protectedNodes.Add(node);
+                foreach (Entity node in carried ?? (IReadOnlyCollection<Entity>)deferred.Keys)
+                {
+                    DeferredNodeProvenance approval = deferred[node];
+                    if (excluded?.Contains(node) == true ||
+                        !IsLive(em, node) || !em.HasComponent<Game.Net.Node>(node) ||
+                        !CanCarryDeferredNode(em, approval, toDelete))
+                    {
+                        continue;
+                    }
+
+                    nodeCandidates.Add(node);
+                    if (approval.IndependentlySelected) independentNodes.Add(node);
+                }
+            }
+
+            var closure = new CascadeClosure(em, toDelete, nodeCandidates, recordApprovals);
+            closure.Discover();
+            HashSet<Entity> affected = closure.Affected;
+            HashSet<Entity> structuralAffected = closure.StructuralAffected;
+            var protectedNodes = new List<Entity>();
+            foreach (Entity node in nodeCandidates)
+            {
+                if (!affected.Contains(node)) protectedNodes.Add(node);
+                else if (independentNodes.Contains(node)) toDelete.Add(node);
             }
             var submitted = new HashSet<Entity>(toDelete);
             List<Entity> structuralOrder = EntityOrder.Sorted(structuralAffected);
@@ -407,6 +466,7 @@ namespace MarqueeDelete
 
             var toUpdate = new HashSet<Entity>(protectedNodes);
             var nodesToScan = new HashSet<Entity>(protectedNodes);
+            var submittedNodes = new List<Entity>();
             List<Entity> submittedOrder = EntityOrder.Sorted(submitted);
             for (int i = 0; i < submittedOrder.Count; i++)
             {
@@ -425,6 +485,7 @@ namespace MarqueeDelete
                     // passing road's ConnectedNode buffer even when none of that road's edges
                     // are in submitted. Walk ConnectedEdge so the surviving road gets Updated.
                     nodesToScan.Add(entity);
+                    submittedNodes.Add(entity);
                 }
                 if (em.HasComponent<Attached>(entity))
                     toUpdate.Add(em.GetComponentData<Attached>(entity).m_Parent);
@@ -451,18 +512,110 @@ namespace MarqueeDelete
                 }
             }
 
-            return new DeletionPlan(toDelete, submitted, toUpdate, affected, structuralAffected, generatedChildOwners);
+            return new DeletionPlan(toDelete, submitted, toUpdate, affected, structuralAffected,
+                closure.GeneratedChildOwners,
+                recordApprovals ? BuildNodeApprovals(submitted, toDelete, deferred, closure) : null,
+                submittedNodes);
         }
 
         internal static List<Entity> GetApprovedNodes(EntityManager em, DeletionPlan approved)
         {
             var nodes = new List<Entity>();
-            List<Entity> ordered = EntityOrder.Sorted(approved.Submitted);
+            List<Entity> ordered = approved.SubmittedNodes ?? EntityOrder.Sorted(approved.Submitted);
             for (int i = 0; i < ordered.Count; i++)
             {
-                if (em.HasComponent<Game.Net.Node>(ordered[i])) nodes.Add(ordered[i]);
+                Entity entity = ordered[i];
+                if (approved.Submitted.Contains(entity) && em.HasComponent<Game.Net.Node>(entity))
+                    nodes.Add(entity);
             }
             return nodes;
+        }
+
+        private static Dictionary<Entity, DeferredNodeProvenance> PendingNodeApprovals(DeletionPlan reviewed,
+            IReadOnlyCollection<Entity> nodes)
+        {
+            if (reviewed?.DeferredNodes == null || nodes == null || nodes.Count == 0) return null;
+
+            Dictionary<Entity, DeferredNodeProvenance> approvals = null;
+            foreach (Entity node in nodes)
+            {
+                if (reviewed.DeferredNodes.TryGetValue(node, out DeferredNodeProvenance approval))
+                {
+                    (approvals ??= new Dictionary<Entity, DeferredNodeProvenance>())[node] = approval;
+                }
+            }
+            return approvals;
+        }
+
+        private static bool CanCarryDeferredNode(EntityManager em, DeferredNodeProvenance approval,
+            HashSet<Entity> retainedRoots)
+        {
+            if (approval.IndependentlySelected) return true;
+
+            bool hasLiveApprovingHost = false;
+            foreach (Entity host in approval.ApprovingHosts)
+            {
+                if (retainedRoots.Contains(host)) return true;
+                hasLiveApprovingHost |= IsLive(em, host);
+            }
+
+            return approval.ApprovingHosts.Count > 0 && !hasLiveApprovingHost && !HasLiveNodeOwner(em, approval.Node);
+        }
+
+        private static bool HasLiveNodeOwner(EntityManager em, Entity node)
+        {
+            if (em.HasComponent<Owner>(node))
+            {
+                Entity owner = em.GetComponentData<Owner>(node).m_Owner;
+                if (owner != node && IsLive(em, owner)) return true;
+            }
+            if (em.HasComponent<Attached>(node))
+            {
+                Entity parent = em.GetComponentData<Attached>(node).m_Parent;
+                if (parent != node && IsLive(em, parent)) return true;
+            }
+            return false;
+        }
+
+        private static bool IsLive(EntityManager em, Entity entity) =>
+            entity != Entity.Null && em.Exists(entity) && !em.HasComponent<Deleted>(entity);
+
+        private static Dictionary<Entity, DeferredNodeProvenance> BuildNodeApprovals(
+            HashSet<Entity> submitted, HashSet<Entity> planRoots,
+            Dictionary<Entity, DeferredNodeProvenance> prior, CascadeClosure closure)
+        {
+            Dictionary<Entity, DeferredNodeProvenance> approvals = null;
+            if (prior != null)
+            {
+                approvals = new Dictionary<Entity, DeferredNodeProvenance>(prior);
+            }
+
+            HashSet<Entity> visited = null;
+            Stack<Entity> pending = null;
+            foreach (Entity node in closure.Nodes)
+            {
+                if (!submitted.Contains(node)) continue;
+
+                DeferredNodeProvenance earlier = null;
+                prior?.TryGetValue(node, out earlier);
+                var hosts = earlier == null ? new HashSet<Entity>() : new HashSet<Entity>(earlier.ApprovingHosts);
+
+                (visited ??= new HashSet<Entity>()).Clear();
+                (pending ??= new Stack<Entity>()).Push(node);
+                while (pending.Count > 0)
+                {
+                    Entity child = pending.Pop();
+                    if (!visited.Add(child)) continue;
+                    if (child != node && planRoots.Contains(child)) hosts.Add(child);
+                    closure.PushParents(child, pending);
+                }
+
+                bool independent = planRoots.Contains(node) || earlier?.IndependentlySelected == true;
+                (approvals ??= new Dictionary<Entity, DeferredNodeProvenance>())[node] =
+                    new DeferredNodeProvenance(node, independent, hosts);
+            }
+
+            return approvals;
         }
 
         /// <summary>
@@ -618,216 +771,230 @@ namespace MarqueeDelete
             }
         }
 
-        private static HashSet<Entity> EstimateAffected(
-            EntityManager em,
-            HashSet<Entity> submitted,
-            List<Entity> selectedNodes,
-            out HashSet<Entity> structuralAffected,
-            out Dictionary<Entity, Entity> generatedChildOwners)
+        private sealed class CascadeClosure
         {
-            generatedChildOwners = null;
-            var toDelete = new HashSet<Entity>(submitted);
-            var nodeCandidates = new Dictionary<Entity, bool>(selectedNodes.Count);
-            foreach (Entity node in selectedNodes) nodeCandidates.Add(node, true);
-            structuralAffected = new HashSet<Entity>();
-            var queue = new Queue<(Entity Entity, bool Structural)>(submitted.Count);
-            List<Entity> seedOrder = EntityOrder.Sorted(submitted);
-            for (int i = 0; i < seedOrder.Count; i++)
+            private readonly EntityManager m_Entities;
+            private readonly Dictionary<Entity, bool> m_NodeCandidates = new Dictionary<Entity, bool>();
+            private readonly Queue<(Entity Entity, bool Structural)> m_Pending;
+            private readonly Dictionary<Entity, (Entity First, List<Entity> Others)> m_ParentsOf;
+
+            internal readonly HashSet<Entity> Affected;
+            internal readonly HashSet<Entity> StructuralAffected = new HashSet<Entity>();
+            internal Dictionary<Entity, Entity> GeneratedChildOwners { get; private set; }
+            internal IEnumerable<Entity> Nodes => m_NodeCandidates.Keys;
+
+            internal CascadeClosure(EntityManager entities, HashSet<Entity> seeds, HashSet<Entity> nodeCandidates,
+                bool recordApprovals)
             {
-                Entity root = seedOrder[i];
-                bool structural = !em.HasComponent<Moving>(root) && !em.HasComponent<Vehicle>(root) &&
-                                  !em.HasComponent<Creature>(root);
-                if (structural) structuralAffected.Add(root);
-                queue.Enqueue((root, structural));
+                m_Entities = entities;
+                Affected = new HashSet<Entity>(seeds);
+                m_Pending = new Queue<(Entity, bool)>(seeds.Count);
+                if (recordApprovals)
+                {
+                    m_ParentsOf = new Dictionary<Entity, (Entity, List<Entity>)>();
+                }
+                foreach (Entity node in nodeCandidates)
+                {
+                    m_NodeCandidates.Add(node, true);
+                }
+
+                foreach (Entity root in EntityOrder.Sorted(seeds))
+                {
+                    bool structural = !entities.HasComponent<Moving>(root) &&
+                                      !entities.HasComponent<Vehicle>(root) &&
+                                      !entities.HasComponent<Creature>(root);
+                    if (structural) StructuralAffected.Add(root);
+                    m_Pending.Enqueue((root, structural));
+                }
             }
 
-            while (queue.Count > 0 || AdmitDisconnectedNodes(em, nodeCandidates, toDelete, structuralAffected, queue))
+            internal void PushParents(Entity entity, Stack<Entity> parents)
             {
-                var entry = queue.Dequeue();
-                Entity current = entry.Entity;
-                bool isStructural = entry.Structural;
-                if (current == Entity.Null || !em.Exists(current))
-                {
-                    continue;
-                }
+                if (m_ParentsOf == null || !m_ParentsOf.TryGetValue(entity, out var recorded)) return;
+                parents.Push(recorded.First);
+                if (recorded.Others == null) return;
+                foreach (Entity parent in recorded.Others) parents.Push(parent);
+            }
 
-                if (em.HasBuffer<LayoutElement>(current))
+            internal void Discover()
+            {
+                while (m_Pending.Count > 0 || AdmitDisconnectedNodes())
                 {
-                    DynamicBuffer<LayoutElement> layout = em.GetBuffer<LayoutElement>(current, true);
-                    for (int i = 0; i < layout.Length; i++)
+                    (Entity current, bool structural) = m_Pending.Dequeue();
+                    if (m_Entities.HasBuffer<LayoutElement>(current))
                     {
-                        EnqueueAffected(em, layout[i].m_Vehicle, isStructural, toDelete, structuralAffected, queue);
-                    }
-                }
-
-                // SubElementDeleteSystem also deletes the owner's routes and vehicles.
-                // Track them for total impact count, but mark them volatile so unpaused traffic churn
-                // does not repeatedly invalidate pending confirmation.
-                if (em.HasBuffer<SubRoute>(current))
-                {
-                    var routes = em.GetBuffer<SubRoute>(current, true);
-                    for (int i = 0; i < routes.Length; i++)
-                        EnqueueAffected(em, routes[i].m_Route, false, toDelete, structuralAffected, queue);
-                }
-                if (em.HasBuffer<OwnedVehicle>(current))
-                {
-                    var vehicles = em.GetBuffer<OwnedVehicle>(current, true);
-                    for (int i = 0; i < vehicles.Length; i++)
-                        EnqueueAffected(em, vehicles[i].m_Vehicle, false, toDelete, structuralAffected, queue);
-                }
-
-                if (em.HasBuffer<InstalledUpgrade>(current))
-                {
-                    DynamicBuffer<InstalledUpgrade> upgrades = em.GetBuffer<InstalledUpgrade>(current, true);
-                    for (int i = 0; i < upgrades.Length; i++)
-                    {
-                        EnqueueAffected(em, upgrades[i].m_Upgrade, isStructural, toDelete, structuralAffected, queue);
-                    }
-                }
-
-                if (em.HasBuffer<SubObject>(current))
-                {
-                    DynamicBuffer<SubObject> subObjects = em.GetBuffer<SubObject>(current, true);
-                    bool isNetworkOwner = isStructural &&
-                        (em.HasComponent<Edge>(current) || em.HasComponent<Game.Net.Node>(current));
-                    bool isBuildingOrGeneratedOwner = isStructural &&
-                        (em.HasComponent<Building>(current) || em.HasComponent<ServiceUpgrade>(current) ||
-                         em.HasComponent<Extension>(current) ||
-                         (generatedChildOwners != null && generatedChildOwners.ContainsKey(current)));
-                    for (int i = 0; i < subObjects.Length; i++)
-                    {
-                        Entity child = subObjects[i].m_SubObject;
-                        EnqueueAffected(em, child, isStructural, toDelete, structuralAffected, queue);
-                        if (!toDelete.Contains(child)) continue;
-
-                        if ((isNetworkOwner && em.HasComponent<Secondary>(child)) ||
-                            (isBuildingOrGeneratedOwner && IsGeneratedBuildingSubObject(em, child)))
+                        var layout = m_Entities.GetBuffer<LayoutElement>(current, true);
+                        for (int i = 0; i < layout.Length; i++)
                         {
-                            RecordGeneratedOwner(em, child, current, ref generatedChildOwners);
+                            EnqueueDependency(current, layout[i].m_Vehicle, structural);
+                        }
+                    }
+
+                    if (m_Entities.HasBuffer<SubRoute>(current))
+                    {
+                        var routes = m_Entities.GetBuffer<SubRoute>(current, true);
+                        for (int i = 0; i < routes.Length; i++)
+                        {
+                            EnqueueDependency(current, routes[i].m_Route, false);
+                        }
+                    }
+                    if (m_Entities.HasBuffer<OwnedVehicle>(current))
+                    {
+                        var vehicles = m_Entities.GetBuffer<OwnedVehicle>(current, true);
+                        for (int i = 0; i < vehicles.Length; i++)
+                        {
+                            EnqueueDependency(current, vehicles[i].m_Vehicle, false);
+                        }
+                    }
+
+                    if (m_Entities.HasBuffer<InstalledUpgrade>(current))
+                    {
+                        var upgrades = m_Entities.GetBuffer<InstalledUpgrade>(current, true);
+                        for (int i = 0; i < upgrades.Length; i++)
+                        {
+                            EnqueueDependency(current, upgrades[i].m_Upgrade, structural);
+                        }
+                    }
+
+                    if (m_Entities.HasBuffer<SubObject>(current))
+                    {
+                        DiscoverSubObjects(current, structural);
+                    }
+
+                    if (m_Entities.HasBuffer<SubArea>(current))
+                    {
+                        var subAreas = m_Entities.GetBuffer<SubArea>(current, true);
+                        for (int i = 0; i < subAreas.Length; i++)
+                        {
+                            EnqueueDependency(current, subAreas[i].m_Area, structural);
+                        }
+                    }
+
+                    if (m_Entities.HasBuffer<SubLane>(current))
+                    {
+                        var subLanes = m_Entities.GetBuffer<SubLane>(current, true);
+                        for (int i = 0; i < subLanes.Length; i++)
+                        {
+                            Entity lane = subLanes[i].m_SubLane;
+                            EnqueueDependency(current, lane, structural);
+                            if (structural && Affected.Contains(lane) && m_Entities.HasComponent<Lane>(lane))
+                            {
+                                RecordGeneratedOwner(lane, current);
+                            }
+                        }
+                    }
+
+                    if (m_Entities.HasBuffer<SubNet>(current))
+                    {
+                        var subNets = m_Entities.GetBuffer<SubNet>(current, true);
+                        for (int i = 0; i < subNets.Length; i++)
+                        {
+                            EnqueueDependency(current, subNets[i].m_SubNet, structural);
                         }
                     }
                 }
+            }
 
-                if (em.HasBuffer<SubArea>(current))
+            private void DiscoverSubObjects(Entity current, bool structural)
+            {
+                var subObjects = m_Entities.GetBuffer<SubObject>(current, true);
+                bool isNetworkOwner = structural &&
+                    (m_Entities.HasComponent<Edge>(current) || m_Entities.HasComponent<Game.Net.Node>(current));
+                bool isBuildingOrGeneratedOwner = structural &&
+                    (m_Entities.HasComponent<Building>(current) || m_Entities.HasComponent<ServiceUpgrade>(current) ||
+                     m_Entities.HasComponent<Extension>(current) || GeneratedChildOwners?.ContainsKey(current) == true);
+                for (int i = 0; i < subObjects.Length; i++)
                 {
-                    DynamicBuffer<SubArea> subAreas = em.GetBuffer<SubArea>(current, true);
-                    for (int i = 0; i < subAreas.Length; i++)
+                    Entity child = subObjects[i].m_SubObject;
+                    EnqueueDependency(current, child, structural);
+                    if (!Affected.Contains(child)) continue;
+
+                    if ((isNetworkOwner && m_Entities.HasComponent<Secondary>(child)) ||
+                        (isBuildingOrGeneratedOwner && IsGeneratedBuildingSubObject(m_Entities, child)))
                     {
-                        EnqueueAffected(em, subAreas[i].m_Area, isStructural, toDelete, structuralAffected, queue);
+                        RecordGeneratedOwner(child, current);
                     }
                 }
+            }
 
-                if (em.HasBuffer<SubLane>(current))
+            private void EnqueueDependency(Entity parent, Entity child, bool structural)
+            {
+                if (!IsLive(m_Entities, child)) return;
+
+                if (m_ParentsOf != null && structural && child != parent)
                 {
-                    DynamicBuffer<SubLane> subLanes = em.GetBuffer<SubLane>(current, true);
-                    for (int i = 0; i < subLanes.Length; i++)
+                    RecordParent(child, parent);
+                }
+
+                if (m_Entities.HasComponent<Game.Net.Node>(child))
+                {
+                    m_NodeCandidates.TryGetValue(child, out bool alreadyStructural);
+                    m_NodeCandidates[child] = alreadyStructural || structural;
+                }
+                else
+                {
+                    EnqueueAffected(child, structural);
+                }
+            }
+
+            private void RecordParent(Entity child, Entity parent)
+            {
+                if (!m_ParentsOf.TryGetValue(child, out var recorded))
+                {
+                    m_ParentsOf.Add(child, (parent, null));
+                }
+                else if (parent != recorded.First)
+                {
+                    if (recorded.Others == null) m_ParentsOf[child] = (recorded.First, new List<Entity>(1) { parent });
+                    else if (!recorded.Others.Contains(parent)) recorded.Others.Add(parent);
+                }
+            }
+
+            private bool AdmitDisconnectedNodes()
+            {
+                foreach (Entity node in EntityOrder.Sorted(m_NodeCandidates.Keys))
+                {
+                    bool structural = m_NodeCandidates[node];
+                    if ((!Affected.Contains(node) || (structural && !StructuralAffected.Contains(node))) &&
+                        CanSafelyDeleteNode(m_Entities, node, Affected))
                     {
-                        Entity lane = subLanes[i].m_SubLane;
-                        EnqueueAffected(em, lane, isStructural, toDelete, structuralAffected, queue);
-                        if (isStructural && toDelete.Contains(lane) && em.HasComponent<Lane>(lane))
-                        {
-                            RecordGeneratedOwner(em, lane, current, ref generatedChildOwners);
-                        }
+                        EnqueueAffected(node, structural);
                     }
                 }
-
-                if (em.HasBuffer<SubNet>(current))
-                {
-                    DynamicBuffer<SubNet> subNets = em.GetBuffer<SubNet>(current, true);
-                    for (int i = 0; i < subNets.Length; i++)
-                    {
-                        Entity subNet = subNets[i].m_SubNet;
-                        if (subNet == Entity.Null || !em.Exists(subNet) || em.HasComponent<Deleted>(subNet))
-                        {
-                            continue;
-                        }
-
-                        if (em.HasComponent<Game.Net.Node>(subNet))
-                        {
-                            nodeCandidates.TryGetValue(subNet, out bool alreadyStructural);
-                            nodeCandidates[subNet] = alreadyStructural || isStructural;
-                        }
-                        else
-                        {
-                            EnqueueAffected(em, subNet, isStructural, toDelete, structuralAffected, queue);
-                        }
-                    }
-                }
-
+                return m_Pending.Count > 0;
             }
 
-            return toDelete;
-        }
-
-        // Check nodes after the affected edges for this pass are known. An admitted node can add
-        // another dependency, so repeat only if admitting a node added work.
-        private static bool AdmitDisconnectedNodes(
-            EntityManager em,
-            Dictionary<Entity, bool> candidates,
-            HashSet<Entity> affected,
-            HashSet<Entity> structuralAffected,
-            Queue<(Entity Entity, bool Structural)> queue)
-        {
-            // Sorted so an admission that changes what the next node may pull in cannot depend on
-            // dictionary order: the same graph always admits the same nodes in the same order.
-            var order = new List<Entity>(candidates.Count);
-            foreach (var candidate in candidates) order.Add(candidate.Key);
-            order.Sort(EntityOrder.ByIndex);
-            for (int i = 0; i < order.Count; i++)
+            private void EnqueueAffected(Entity entity, bool structural)
             {
-                Entity node = order[i];
-                bool structural = candidates[node];
-                if ((!affected.Contains(node) || (structural && !structuralAffected.Contains(node))) &&
-                    CanSafelyDeleteNode(em, node, affected))
+                bool added = Affected.Add(entity);
+                bool promoted = structural && StructuralAffected.Add(entity);
+                if (added || promoted)
                 {
-                    EnqueueAffected(em, node, structural, affected, structuralAffected, queue);
+                    m_Pending.Enqueue((entity, structural));
                 }
             }
-            return queue.Count > 0;
-        }
 
-        private static bool IsGeneratedBuildingSubObject(EntityManager em, Entity child) =>
-            !em.HasComponent<Edge>(child) &&
-            !em.HasComponent<Game.Net.Node>(child) &&
-            !em.HasComponent<Game.Areas.Area>(child) &&
-            !em.HasComponent<Building>(child) &&
-            !em.HasComponent<ServiceUpgrade>(child) &&
-            !em.HasComponent<Extension>(child) &&
-            !em.HasComponent<Game.Objects.UniqueObject>(child) &&
-            !em.HasComponent<Game.Objects.OutsideConnection>(child) &&
-            !em.HasComponent<Game.Net.OutsideConnection>(child) &&
-            !em.HasComponent<Game.Objects.ElectricityOutsideConnection>(child) &&
-            !em.HasComponent<Game.Objects.WaterPipeOutsideConnection>(child);
-
-        private static void RecordGeneratedOwner(EntityManager em, Entity child, Entity owner,
-            ref Dictionary<Entity, Entity> generatedChildOwners)
-        {
-            if (child != owner && em.HasComponent<Owner>(child) &&
-                em.GetComponentData<Owner>(child).m_Owner == owner)
+            private void RecordGeneratedOwner(Entity child, Entity owner)
             {
-                (generatedChildOwners ??= new Dictionary<Entity, Entity>())[child] = owner;
-            }
-        }
-
-        private static void EnqueueAffected(
-            EntityManager em,
-            Entity entity,
-            bool structural,
-            HashSet<Entity> toDelete,
-            HashSet<Entity> structuralAffected,
-            Queue<(Entity Entity, bool Structural)> queue)
-        {
-            if (entity == Entity.Null || !em.Exists(entity) || em.HasComponent<Deleted>(entity))
-            {
-                return;
+                if (child != owner && m_Entities.HasComponent<Owner>(child) &&
+                    m_Entities.GetComponentData<Owner>(child).m_Owner == owner)
+                {
+                    (GeneratedChildOwners ??= new Dictionary<Entity, Entity>())[child] = owner;
+                }
             }
 
-            bool addedToDelete = toDelete.Add(entity);
-            bool promotedToStructural = structural && structuralAffected.Add(entity);
-            if (addedToDelete || promotedToStructural)
-            {
-                queue.Enqueue((entity, structural));
-            }
+            private static bool IsGeneratedBuildingSubObject(EntityManager em, Entity child) =>
+                !em.HasComponent<Edge>(child) &&
+                !em.HasComponent<Game.Net.Node>(child) &&
+                !em.HasComponent<Game.Areas.Area>(child) &&
+                !em.HasComponent<Building>(child) &&
+                !em.HasComponent<ServiceUpgrade>(child) &&
+                !em.HasComponent<Extension>(child) &&
+                !em.HasComponent<Game.Objects.UniqueObject>(child) &&
+                !em.HasComponent<Game.Objects.OutsideConnection>(child) &&
+                !em.HasComponent<Game.Net.OutsideConnection>(child) &&
+                !em.HasComponent<Game.Objects.ElectricityOutsideConnection>(child) &&
+                !em.HasComponent<Game.Objects.WaterPipeOutsideConnection>(child);
         }
 
         private static Entity ResolveController(EntityManager em, Entity root)

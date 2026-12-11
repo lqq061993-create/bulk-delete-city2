@@ -245,6 +245,11 @@ namespace MarqueeDelete
             CheckType("Game.Areas.SurfaceLayerData", missing);
             CheckType("Game.Net.NetCustomColorVariation", missing);
             CheckType("Game.Rendering.MeshColorVariation", missing);
+            CheckType("Game.Tools.Warning", missing);
+            CheckType("Game.Tools.Error", missing);
+            CheckType("Game.Net.Roundabout", missing);
+            CheckType("Game.Tools.CourseSplitSystem", missing);
+            CheckType("Game.Tools.ToolOutputSystem", missing);
 
             CompatibilityTier tier;
             string status;
