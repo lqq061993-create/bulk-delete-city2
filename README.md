@@ -6,6 +6,8 @@
 
 [1.7.0f1 兼容性更新说明](MarqueeDelete/docs/2026-12-03-1.7.0f1-update.md)
 
+[Paradox Mods 模组页](https://mods.paradoxplaza.com/mods/167502/Windows) · [Paradox 论坛反馈](https://forum.paradoxplaza.com/forum/threads/bulk-delete-feedback.1954927/)
+
 ---
 
 ## ⚠️ 重要声明与风险提示（AI 全程制作）

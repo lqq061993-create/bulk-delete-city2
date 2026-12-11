@@ -4,6 +4,10 @@
 	<ShortDescription Value="批量删除 · Bulk Delete：矩形/多边形/笔画/涂抹笔刷框选、实时预览、原版风UI、精细筛选、全局撤回（DeepSeek/GPT/Gemini AI 全程制作） | Box/polygon/freehand/brush bulk delete, live preview, game-style UI, filters &amp; global undo (AI-made)." />
 	<LongDescription>**批量删除 · Bulk Delete**
 
+Paradox 论坛 [讨论与反馈 / Forum feedback](https://forum.paradoxplaza.com/forum/threads/bulk-delete-feedback.1954927/)
+
+GitHub 仓库 [https://github.com/lqq061993-create/bulk-delete-city2](https://github.com/lqq061993-create/bulk-delete-city2)
+
 ### ⚠️ 重要声明与风险提示（AI 全程制作）
 
 > **本模组的全部制作过程完全由 DeepSeek、GPT 与 Gemini AI 控制完成。**
@@ -71,4 +75,6 @@
   <ModVersion Value="2.8.0" />
 	<GameVersion Value="1.7*" />
 	<ChangeLog>v2.8.0：新增涂抹笔刷框选模式（圆/方/五角星，8-128m，支持多笔叠加与地形贴合覆盖层）、绘制中实时预览与半透明渐变选区填充、经典/原版风 UI 样式一键切换；保留完整内置全局撤回与分步恢复。</ChangeLog>
+  <ForumLink Value="https://forum.paradoxplaza.com/forum/threads/bulk-delete-feedback.1954927/" />
+  <ExternalLink Type="github" Url="https://github.com/lqq061993-create/bulk-delete-city2" />
 </Publish>
