@@ -1,0 +1,4 @@
+interface:
+  display_name: "模组项目交接"
+  short_description: "按仓库和版本追溯决策、已解决问题、未验证风险与下一步方案"
+  default_prompt: "使用 $project-memory 从当前分支恢复上下文，整理已解决问题和实机待测项。"

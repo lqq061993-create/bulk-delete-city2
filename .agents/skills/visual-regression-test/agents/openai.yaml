@@ -1,0 +1,4 @@
+interface:
+  display_name: "游戏录屏逐帧对比"
+  short_description: "按帧比较对齐的游戏录屏，标出相交道路闪烁及选区异常的候选区间"
+  default_prompt: "使用 $visual-regression-test 对比两个版本的同一段路口录屏，定位可疑帧。"

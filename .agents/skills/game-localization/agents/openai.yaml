@@ -1,0 +1,4 @@
+interface:
+  display_name: "游戏汉化检查"
+  short_description: "核验双语键、重复词条、格式占位符和富文本，复查中文界面排版"
+  default_prompt: "使用 $game-localization 检查中英文词条，给出缺失键和占位符错误。"

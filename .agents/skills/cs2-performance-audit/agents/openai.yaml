@@ -1,0 +1,4 @@
+interface:
+  display_name: "天际线2性能检查"
+  short_description: "对比两次实机帧时间和长帧数据，定位批量删除及撤回的性能风险"
+  default_prompt: "使用 $cs2-performance-audit 比较两次相同存档的帧耗时，找出长帧集中区间。"

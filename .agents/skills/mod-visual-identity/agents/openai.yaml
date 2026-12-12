@@ -1,0 +1,4 @@
+interface:
+  display_name: "模组视觉规范"
+  short_description: "统一模组商店封面、工具图标和品牌配色，验证小尺寸与中英文可读性"
+  default_prompt: "使用 $mod-visual-identity 为批量删除和撤回上一步设计一套封面与图标规范。"

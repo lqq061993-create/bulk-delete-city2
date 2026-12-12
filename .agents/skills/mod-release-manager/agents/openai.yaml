@@ -1,0 +1,4 @@
+interface:
+  display_name: "模组发布检查"
+  short_description: "核验开发版和发布版、构建产物、回滚方式，生成更新说明与下一步方案"
+  default_prompt: "使用 $mod-release-manager 只做批量删除的发布预检，检查版本并给出下一步。"
