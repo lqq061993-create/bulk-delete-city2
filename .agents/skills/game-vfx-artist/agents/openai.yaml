@@ -1,0 +1,4 @@
+interface:
+  display_name: "游戏实时特效"
+  short_description: "制作选区高亮、定位光圈与粒子原型，检查性能与游戏内显示"
+  default_prompt: "使用 $game-vfx-artist 制作贴地笔刷光圈原型并检查重叠时的亮度。"

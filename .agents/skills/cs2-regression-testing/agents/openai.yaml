@@ -1,0 +1,4 @@
+interface:
+  display_name: "天际线2回归测试"
+  short_description: "复查误删、部分预览、道路闪烁和连续撤回，区分离线与实机证据"
+  default_prompt: "使用 $cs2-regression-testing 对这次撤回改动做回归验证并列出未通过项。"

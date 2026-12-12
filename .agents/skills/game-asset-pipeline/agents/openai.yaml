@@ -1,0 +1,4 @@
+interface:
+  display_name: "游戏资产制作"
+  short_description: "制作城市道具与建筑模型，检查几何、贴图和游戏导入准备情况"
+  default_prompt: "使用 $game-asset-pipeline 制作一个公交站亭模型并列出导入前检查结果。"

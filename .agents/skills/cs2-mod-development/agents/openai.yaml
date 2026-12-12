@@ -1,0 +1,4 @@
+interface:
+  display_name: "天际线2模组开发"
+  short_description: "追踪批量删除的界面绑定、ECS 提交和兼容边界并实现改动"
+  default_prompt: "使用 $cs2-mod-development 检查笔刷预览与实际选区不一致的原因并修复。"

@@ -1,0 +1,4 @@
+interface:
+  display_name: "天际线2日志分析"
+  short_description: "本地聚合游戏日志中的异常和警告，定位首次故障并提供复现步骤"
+  default_prompt: "使用 $cs2-log-analyzer 分析本次 Player.log 中撤回中断的首个异常。"

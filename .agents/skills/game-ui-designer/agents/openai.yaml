@@ -1,0 +1,4 @@
+interface:
+  display_name: "游戏界面设计"
+  short_description: "设计可编辑的模组面板、工具栏与图标，检查中文排版和交互状态"
+  default_prompt: "使用 $game-ui-designer 设计批量删除的筛选和确认面板，覆盖中英文状态。"
