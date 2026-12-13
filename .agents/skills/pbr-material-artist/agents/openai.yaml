@@ -1,0 +1,4 @@
+interface:
+  display_name: "游戏PBR材质制作"
+  short_description: "检查材质纹理尺寸、数据通道和法线方向，输出可核验的通道打包结果"
+  default_prompt: "使用 $pbr-material-artist 检查这组金属度、粗糙度和环境遮蔽贴图并按目标规范打包。"

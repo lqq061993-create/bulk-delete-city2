@@ -1,0 +1,4 @@
+interface:
+  display_name: "GitHub多仓库管理"
+  short_description: "追踪模组仓库的分支、提交和本地差异，整理依赖顺序与发布计划"
+  default_prompt: "使用 $github-project-manager 检查多个模组的开发进度，按仓库列出风险与下一步。"

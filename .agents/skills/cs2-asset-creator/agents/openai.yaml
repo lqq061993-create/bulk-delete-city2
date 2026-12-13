@@ -1,0 +1,4 @@
+interface:
+  display_name: "天际线2资产制作"
+  short_description: "按游戏编辑器要求制作建筑与静态道具，生成可调整尺寸的公交站亭"
+  default_prompt: "使用 $cs2-asset-creator 制作一座四米宽的公交站亭，并列出游戏导入检查项。"

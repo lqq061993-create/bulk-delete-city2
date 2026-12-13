@@ -1,0 +1,4 @@
+interface:
+  display_name: "Blender建模与渲染"
+  short_description: "使用 Blender 建模、布光和多角度渲染，保留可编辑场景与原文件"
+  default_prompt: "使用 $blender-3d-artist 为模型制作四个角度的棚拍预览，检查构图和材质。"

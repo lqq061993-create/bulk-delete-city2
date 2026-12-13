@@ -1,0 +1,4 @@
+interface:
+  display_name: "游戏宣传片制作"
+  short_description: "按分镜裁切和拼接实机视频，统一画幅与帧率并校验导出文件"
+  default_prompt: "使用 $game-trailer-maker 将实机片段剪成一版展示笔刷、确认和撤回的功能短片。"

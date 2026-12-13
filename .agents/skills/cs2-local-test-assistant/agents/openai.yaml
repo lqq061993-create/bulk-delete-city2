@@ -1,0 +1,4 @@
+interface:
+  display_name: "天际线2本地测试助手"
+  short_description: "为批量删除执行环境预检、隔离构建、回归测试、备份安装与日志摘要"
+  default_prompt: "使用 $cs2-local-test-assistant 预检本地环境，列出批量删除的构建和实机测试步骤。"

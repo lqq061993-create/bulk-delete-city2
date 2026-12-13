@@ -16,15 +16,42 @@
 | [visual-regression-test](visual-regression-test/SKILL.md) | 比较对齐录屏中主路区域的亮度，定位疑似闪烁帧 |
 | [project-memory](project-memory/SKILL.md) | 交接上次修改，区分源码、构建、发布与实机状态 |
 | [mod-visual-identity](mod-visual-identity/SKILL.md) | 设计模组系列封面与小尺寸图标，检查辨识度和双语排版 |
+| [cs2-local-test-assistant](cs2-local-test-assistant/SKILL.md) | 检查 Windows 环境，运行回归、构建、备份试装或生成日志摘要 |
+| [cs2-asset-creator](cs2-asset-creator/SKILL.md) | 生成参数化公交站亭，准备静态道具的游戏导入清单 |
+| [blender-3d-artist](blender-3d-artist/SKILL.md) | 生成透明背景的四视角棚拍预览 |
+| [pbr-material-artist](pbr-material-artist/SKILL.md) | 核对数据贴图并打包约定为 ORM 的 RGB 通道 |
+| [game-trailer-maker](game-trailer-maker/SKILL.md) | 按镜头清单裁切并拼接横竖屏 MP4 |
+| [github-project-manager](github-project-manager/SKILL.md) | 分仓核对提交、工作树差异和模组兼容关系 |
+
+## 在 Windows 上测试批量删除
+
+下载或检出包含本目录的完整分支，在仓库内双击 [LocalTest.cmd](cs2-local-test-assistant/scripts/LocalTest.cmd)。无需把技能目录复制到游戏 Mods 目录。使用 Python 3.9+、PowerShell 7 与 .NET 8 SDK。完整构建另需 Node.js 18+、npm、游戏安装目录及项目所需程序集。
+
+|菜单|动作|
+|---|---|
+|1|检查环境与文件路径，输入包含 Cities2_Data 的游戏根目录|
+|2|运行独立测试与删除回归|
+|3|构建 UI 和 DLL，执行完整测试，不安装|
+|4|确认后重新构建和测试，备份并试装。先关闭游戏并检查订阅版冲突|
+|5|读取当前用户 Player.log，只显示关键词计数|
+|6|退出|
+
+测试助手在当前工作副本运行项目原有脚本。UI 输出到 dist/_ui_stage。试装日志中 Backup / recovery 指向本次临时目录，已有安装会保留在 previous 子目录。仅处理带项目归属标记且 DLL 哈希一致的旧版。首次安装没有旧版备份。详细检查、命令行与恢复步骤见[本地测试助手](cs2-local-test-assistant/SKILL.md)。此处的自动化测试使用临时目录模拟安装，仍需在 Windows 和游戏中验证。
 
 ## 从仓库根目录运行
 
-使用 Python 3.9+。前两个命令只读当前仓库，第三个命令用临时合成数据测试版本、帧时间、两种词典和视频对比。视频及完整测试需要 NumPy、FFmpeg 6+ 和 ffprobe。其他新增脚本只用标准库。
+使用 Python 3.9+。前两个命令只读当前仓库，第三个命令用临时合成数据测试版本、帧时间、两种词典和视频对比。视频及完整测试需要 NumPy、FFmpeg 6+ 和 ffprobe。
 
 ```sh
 python3 .agents/skills/mod-release-manager/scripts/check_versions.py MarqueeDelete
 python3 .agents/skills/game-localization/scripts/check_locale.py MarqueeDelete/Localization.cs
 python3 .agents/skills/tests/test_checks.py
+```
+
+第三批的 9 项独立测试需要 Git、Pillow、Blender 4.3 和支持 libx264 的 FFmpeg 6+（含 ffprobe）。全部使用临时目录和合成数据，不会部署到游戏。
+
+```sh
+python3 -B .agents/skills/tests/test_workflows.py
 ```
 
 ## 建议流程
